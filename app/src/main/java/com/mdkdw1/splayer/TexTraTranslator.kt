@@ -18,10 +18,18 @@ object TexTraTranslator {
     // 로그인 ID (NICT 사이트의 UserID)
     private const val USER_NAME = "kjf6k"
 
-    private val client = OkHttpClient.Builder()
+    private fun newClient(): OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
+        .dns { hostname ->
+            val addrs = java.net.InetAddress.getAllByName(hostname)
+            val ipv4 = addrs.filterIsInstance<java.net.Inet4Address>()
+            if (ipv4.isNotEmpty()) ipv4 else addrs.toList()
+        }
         .build()
+
+    private val client = newClient()
 
     private val lock = ReentrantLock()
     @Volatile private var cachedToken: String? = null
@@ -49,7 +57,7 @@ object TexTraTranslator {
                 .build()
 
             val req = Request.Builder().url(TOKEN_URL).post(body).build()
-            client.newCall(req).execute().use { resp ->
+            newClient().newCall(req).execute().use { resp ->
                 val bodyStr = resp.body?.string() ?: ""
                 if (!resp.isSuccessful) {
                     LogBus.log(TAG, "토큰 HTTP ${resp.code}")

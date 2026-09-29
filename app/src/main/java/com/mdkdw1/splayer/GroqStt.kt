@@ -23,16 +23,26 @@ object GroqStt {
     private const val ENDPOINT = "https://api.groq.com/openai/v1/audio/transcriptions"
     private const val MODEL = "whisper-large-v3"
     private const val MAX_CHUNK_BYTES = 20 * 1024 * 1024
-    private const val CONCURRENCY = 3
+    private const val CONCURRENCY = 2
 
     data class Segment(val startMs: Long, val endMs: Long, val text: String)
     data class Result(val text: String, val language: String?, val segments: List<Segment>)
 
-    private val client = OkHttpClient.Builder()
+    // ★ 새 클라이언트 생성 함수 (DNS 캐시 초기화 목적)
+    private fun newClient(): OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(30, TimeUnit.SECONDS)
         .readTimeout(300, TimeUnit.SECONDS)
         .writeTimeout(120, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
+        .dns { hostname ->
+            // IPv4 우선 (IPv6 문제 회피)
+            val addrs = java.net.InetAddress.getAllByName(hostname)
+            val ipv4 = addrs.filterIsInstance<java.net.Inet4Address>()
+            if (ipv4.isNotEmpty()) ipv4 else addrs.toList()
+        }
         .build()
+
+    private val client = newClient()
 
     suspend fun transcribe(
         wavFile: File,
@@ -85,16 +95,24 @@ object GroqStt {
             LogBus.log(TAG, "  [첫 청크] 우선 처리 시작")
             var firstResult: Result? = null
             var attempt = 0
-            while (attempt < 3 && firstResult == null) {
+            val maxFirstAttempt = 8
+            while (attempt < maxFirstAttempt && firstResult == null) {
                 try {
                     firstResult = transcribeSingle(firstFile, language, firstOffset) {}
                     if (firstResult == null) {
                         attempt++
-                        if (attempt < 3) delay(2000L * attempt)
+                        if (attempt < maxFirstAttempt) {
+                            val waitMs = minOf(30000L, 3000L * attempt)
+                            LogBus.log(TAG, "  [첫 청크] 재시도 $attempt (대기 ${waitMs/1000}초)")
+                            delay(waitMs)
+                        }
                     }
                 } catch (e: Exception) {
                     attempt++
-                    if (attempt < 3) delay(2000L * attempt)
+                    if (attempt < maxFirstAttempt) {
+                        val waitMs = minOf(30000L, 3000L * attempt)
+                        delay(waitMs)
+                    }
                 }
             }
             firstFile.delete()
@@ -128,16 +146,24 @@ object GroqStt {
 
                             var result: Result? = null
                             var attempt = 0
-                            while (attempt < 3 && result == null) {
+                            val maxAttempt = 8   // 3 → 8 강화
+                            while (attempt < maxAttempt && result == null) {
                                 try {
                                     result = transcribeSingle(chunkFile, language, offsetMs) {}
                                     if (result == null) {
                                         attempt++
-                                        if (attempt < 3) delay(2000L * attempt)
+                                        if (attempt < maxAttempt) {
+                                            val waitMs = minOf(30000L, 3000L * attempt)
+                                            LogBus.log(TAG, "  [청크 ${i+1}] 재시도 $attempt (대기 ${waitMs/1000}초)")
+                                            delay(waitMs)
+                                        }
                                     }
                                 } catch (e: Exception) {
                                     attempt++
-                                    if (attempt < 3) delay(2000L * attempt)
+                                    if (attempt < maxAttempt) {
+                                        val waitMs = minOf(30000L, 3000L * attempt)
+                                        delay(waitMs)
+                                    }
                                 }
                             }
 
@@ -221,7 +247,8 @@ object GroqStt {
                 .build()
 
             onProgress(20)
-            client.newCall(request).execute().use { resp ->
+            val attemptClient = newClient()   // ★ 매번 새 클라이언트 (DNS 캐시 초기화)
+            attemptClient.newCall(request).execute().use { resp ->
                 onProgress(80)
                 val bodyStr = resp.body?.string() ?: ""
                 if (!resp.isSuccessful) {
