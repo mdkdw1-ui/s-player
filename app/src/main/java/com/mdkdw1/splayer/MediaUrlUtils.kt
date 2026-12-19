@@ -142,6 +142,19 @@ object MediaUrlUtils {
 
     fun isHlsUrl(url: String): Boolean = isHttpUrl(url) && pathOf(url).endsWith(".m3u8")
 
+    /** v0.9.2: DASH 매니페스트(.mpd) URL 여부. 쿼리스트링(?manifest=…, ?CMCD=…)과 프래그먼트는 무시한다. */
+    fun isDashUrl(url: String?): Boolean {
+        val t = url?.trim().orEmpty()
+        return isHttpUrl(t) && pathOf(t).endsWith(".mpd")
+    }
+
+    /**
+     * v0.9.2: ExoPlayer MediaItem 에 넘길 MIME 힌트.
+     * DASH(.mpd) URL 은 `application/dash+xml` 을 명시해 확장자·쿼리스트링과 무관하게
+     * DefaultMediaSourceFactory 가 DashMediaSource 로 라우팅하게 한다. 그 외는 null(확장자 추론).
+     */
+    fun playbackMimeHint(url: String?): String? = if (isDashUrl(url)) "application/dash+xml" else null
+
     /** 통합 매니페스트(.m3u8 / .mpd) 여부. */
     fun isManifestUrl(url: String): Boolean {
         if (!isHttpUrl(url)) return false

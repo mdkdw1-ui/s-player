@@ -378,13 +378,27 @@ fun WebViewBox(
                         }
                     }
 
-                    // 웹 페이지의 카메라·마이크 등 민감 권한 요청은 자동 승인하지 않고 거부한다
+                    // v0.9.2: DRM(EME) 재생에 필요한 RESOURCE_PROTECTED_MEDIA_ID 만 허용하고,
+                    // 카메라·마이크 등 다른 민감 권한 요청은 기존대로 거부한다.
                     override fun onPermissionRequest(request: PermissionRequest?) {
                         try {
-                            val resources = request?.resources?.joinToString(",") ?: ""
-                            onLog("웹 권한 요청 거부: $resources")
-                            request?.deny()
-                        } catch (_: Throwable) {}
+                            val resources = request?.resources?.toList() ?: emptyList()
+                            if (WebPermissionPolicy.allowsProtectedMedia(resources)) {
+                                onLog("웹 보호 미디어(DRM) 권한 허용: ${PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID}")
+                                request?.grant(arrayOf(PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID))
+                                val denied = WebPermissionPolicy.deniedResources(resources)
+                                if (denied.isNotEmpty()) {
+                                    onLog("웹 권한 거부(미허용): ${denied.joinToString(",")}")
+                                }
+                            } else {
+                                onLog("웹 권한 요청 거부: ${resources.joinToString(",")}")
+                                request?.deny()
+                            }
+                        } catch (t: Throwable) {
+                            try {
+                                request?.deny()
+                            } catch (_: Throwable) {}
+                        }
                     }
                 }
 

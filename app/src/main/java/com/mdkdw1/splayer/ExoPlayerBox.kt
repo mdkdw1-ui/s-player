@@ -546,6 +546,12 @@ private fun buildPlayerMediaItem(
 ): MediaItem {
     val builder = MediaItem.Builder().setUri(url)
     try {
+        // v0.9.2: DASH(.mpd) 매니페스트는 MIME 힌트를 명시해 DashMediaSource 로 라우팅한다.
+        MediaUrlUtils.playbackMimeHint(url)?.let { mime -> builder.setMimeType(mime) }
+    } catch (t: Throwable) {
+        LogBus.log("ExoPlayer", "MIME 힌트 적용 실패: ${t.message ?: t.javaClass.simpleName}")
+    }
+    try {
         if (!useExternalSubtitle && subtitleEnabled && srt != null && srt.exists()) {
             val subtitle = MediaItem.SubtitleConfiguration.Builder(Uri.fromFile(srt))
                 .setMimeType(MimeTypes.APPLICATION_SUBRIP)
