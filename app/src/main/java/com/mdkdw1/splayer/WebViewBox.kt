@@ -225,12 +225,26 @@ fun WebViewBox(
         }
     }
 
-    Box(modifier = modifier) {
+    // 부모 Box(Modifier.weight(1f).fillMaxWidth())가 남은 높이를 그대로 주고,
+    // 내부 WebView 는 MATCH_PARENT 로 그 영역을 100% 채운다. (v0.8.7 웹 풀사이즈 보장)
+    Box(modifier = modifier.fillMaxSize()) {
         AndroidView(
             modifier = Modifier.fillMaxSize(),
             factory = { context ->
                 val wv = WebView(context).apply {
                     setBackgroundColor(android.graphics.Color.BLACK)
+                    // ===== v0.8.7: 웹 화면 100% 채움 + 스크롤·터치 보장 =====
+                    layoutParams = ViewGroup.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                    )
+                    isNestedScrollingEnabled = true
+                    isVerticalScrollBarEnabled = true
+                    isHorizontalScrollBarEnabled = false
+                    overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+                    scrollBarStyle = View.SCROLLBARS_INSIDE_OVERLAY
+                    isFocusable = true
+                    isFocusableInTouchMode = true
                 }
 
                 // 쿠키 매니저 설정 (로그인 세션·서드파티 쿠키 유지)

@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
@@ -45,6 +46,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -52,6 +54,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -106,6 +109,8 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
     var sourceLangMenuOpen by remember { mutableStateOf(false) }
     var historyPanelOpen by remember { mutableStateOf(false) }
     var bookmarkPanelOpen by remember { mutableStateOf(false) }
+    // v0.8.7: 웹 모드에서 히어로 카드·배속 슬라이더·옵션 칩은 기본 접힘 (상단 ⚙ / ⋮ 로만 펼침)
+    var webToolsExpanded by remember { mutableStateOf(WebLayoutPolicy.WEB_TOOLS_DEFAULT_EXPANDED) }
     // 원탭 외부 자막/오디오 캡처 시작 과정(오버레이 → RECORD_AUDIO → 알림 → MediaProjection)이 진행 중인지
     var pendingCaptureFlow by remember { mutableStateOf<CaptureFlow?>(null) }
     var notificationsAsked by remember { mutableStateOf(false) }
@@ -255,6 +260,147 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
             .fillMaxSize()
             .background(Brush.verticalGradient(listOf(SPalette.BgDeep, SPalette.BgMid, SPalette.BgDeep)))
     ) {
+        val webMode = mode == PlayerMode.WEBVIEW
+
+        // 공용 "더보기" 드롭다운 (로컬 모드 TopAppBar · 웹 모드 초슬림 헤더에서 같은 메뉴를 연다)
+        val moreMenuContent: @Composable () -> Unit = {
+                    DropdownMenu(
+                        expanded = moreMenuOpen,
+                        onDismissRequest = { moreMenuOpen = false }
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("Whisper: ${whisperModel.model.displayName}") },
+                            onClick = { whisperMenuOpen = true; moreMenuOpen = false }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("언어: ${modelStatus.language.displayName}") },
+                            onClick = { langMenuOpen = true; moreMenuOpen = false }
+                        )
+                        if (mode == PlayerMode.WEBVIEW) {
+                            DropdownMenuItem(
+                                text = { Text("↻ 새로고침") },
+                                onClick = { webViewRef?.reload(); moreMenuOpen = false }
+                            )
+                        }
+                        DropdownMenuItem(
+                            text = { Text(if (logPanelOpen) "로그 닫기" else "로그 보기") },
+                            onClick = { logPanelOpen = !logPanelOpen; moreMenuOpen = false }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("캐시 목록") },
+                            onClick = { cachePanelOpen = true; moreMenuOpen = false }
+                        )
+                        HorizontalDivider()
+                        if (mode == PlayerMode.WEBVIEW) {
+                            // ===== 웹 모드: 바로가기·URL 복사·북마크·UA·웹 도구 토글은 이 메뉴에서만 펼친다 =====
+                            WebUrlUtils.SHORTCUTS.forEach { shortcut ->
+                                DropdownMenuItem(
+                                    text = { Text("${shortcut.label}  ·  ${shortcut.url.substringAfter("//")}") },
+                                    onClick = {
+                                        vm.onUrlInputChange(shortcut.url)
+                                        vm.navigateToInput()
+                                        moreMenuOpen = false
+                                    }
+                                )
+                            }
+                            HorizontalDivider()
+                            DropdownMenuItem(
+                                text = { Text("📋 URL 복사") },
+                                onClick = {
+                                    try {
+                                        val clipboard = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                        clipboard.setPrimaryClip(ClipData.newPlainText("S-Player URL", urlInput))
+                                        showToast("URL 복사됨")
+                                    } catch (e: Exception) {
+                                        LogBus.log("UI", "URL 복사 실패: ${e.message}")
+                                    }
+                                    moreMenuOpen = false
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text(if (WebLayoutPolicy.isBookmarked(urlInput, bookmarks.map { it.url })) "⭐ 북마크 해제" else "☆ 북마크 추가") },
+                                onClick = {
+                                    vm.toggleBookmark(urlInput, "")
+                                    moreMenuOpen = false
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("⭐ 북마크 목록 (${bookmarks.size})") },
+                                onClick = { bookmarkPanelOpen = true; moreMenuOpen = false }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("📜 방문 기록 (${history.size})") },
+                                onClick = { historyPanelOpen = true; moreMenuOpen = false }
+                            )
+                            DropdownMenuItem(
+                                text = { Text(if (desktopUA) "🌐 데스크톱 UA (ON)" else "📱 모바일 UA (OFF)") },
+                                onClick = { vm.toggleDesktopUA(); moreMenuOpen = false }
+                            )
+                            DropdownMenuItem(
+                                text = { Text(if (webToolsExpanded) "▾ 웹 도구 접기 (배속·외부 자막)" else "⚙ 웹 도구 펼치기 (배속·외부 자막)") },
+                                onClick = { webToolsExpanded = !webToolsExpanded; moreMenuOpen = false }
+                            )
+                            if (urlInput.isNotBlank()) {
+                                DropdownMenuItem(
+                                    text = { Text("📝 URL STT (전체)") },
+                                    onClick = { vm.runUrlStt(urlInput); sttPanelOpen = true; moreMenuOpen = false }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("▶ URL STT (스트리밍)") },
+                                    onClick = { vm.runUrlSttStreaming(urlInput); sttPanelOpen = true; moreMenuOpen = false }
+                                )
+                            }
+                            DropdownMenuItem(
+                                text = { Text("📁 파일 STT") },
+                                onClick = { filePicker.launch(arrayOf("audio/*", "video/*")); moreMenuOpen = false }
+                            )
+                        } else {
+                            DropdownMenuItem(
+                                text = { Text("📜 방문 기록") },
+                                onClick = { historyPanelOpen = true; moreMenuOpen = false }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("⭐ 북마크") },
+                                onClick = { bookmarkPanelOpen = true; moreMenuOpen = false }
+                            )
+                            DropdownMenuItem(
+                                text = { Text(if (desktopUA) "🌐 데스크톱 UA (ON)" else "📱 모바일 UA (OFF)") },
+                                onClick = { vm.toggleDesktopUA(); moreMenuOpen = false }
+                            )
+                            DropdownMenuItem(
+                                text = { Text(if (WebPrefs.isBookmarked(ctx, urlInput)) "⭐ 북마크 제거" else "☆ 북마크 추가") },
+                                onClick = {
+                                    vm.toggleBookmark(urlInput, "")
+                                    moreMenuOpen = false
+                                }
+                            )
+                        }
+                        DropdownMenuItem(
+                            text = { Text(if (captureOn) "캡처 중지" else "캡처 시작") },
+                            onClick = {
+                                if (captureOn) vm.stopCapture()
+                                else beginAudioCapture()
+                                moreMenuOpen = false
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text(if (FloatingSubtitleService.isRunning) "플로팅 자막 끄기" else "플로팅 자막 켜기") },
+                            onClick = {
+                                if (FloatingSubtitleService.isRunning) {
+                                    FloatingSubtitleService.stop(ctx)
+                                } else if (OverlayPermissionHelper.canDrawOverlays(ctx)) {
+                                    FloatingSubtitleService.start(ctx)
+                                } else {
+                                    pendingCaptureFlow = null
+                                    overlayLauncher.launch(OverlayPermissionHelper.buildSettingsIntent(ctx))
+                                }
+                                moreMenuOpen = false
+                            }
+                        )
+                    }
+        }
+
+        if (!webMode) {
         TopAppBar(
             colors = TopAppBarDefaults.topAppBarColors(
                 containerColor = Color(0xE60B1226),
@@ -325,78 +471,158 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                     IconButton(onClick = { moreMenuOpen = true }) {
                         Icon(Icons.Default.MoreVert, contentDescription = "더보기")
                     }
-                    DropdownMenu(
-                        expanded = moreMenuOpen,
-                        onDismissRequest = { moreMenuOpen = false }
-                    ) {
-                        DropdownMenuItem(
-                            text = { Text("Whisper: ${whisperModel.model.displayName}") },
-                            onClick = { whisperMenuOpen = true; moreMenuOpen = false }
-                        )
-                        DropdownMenuItem(
-                            text = { Text("언어: ${modelStatus.language.displayName}") },
-                            onClick = { langMenuOpen = true; moreMenuOpen = false }
-                        )
-                        if (mode == PlayerMode.WEBVIEW) {
-                            DropdownMenuItem(
-                                text = { Text("새로고침") },
-                                onClick = { webViewRef?.reload(); moreMenuOpen = false }
-                            )
-                        }
-                        DropdownMenuItem(
-                            text = { Text(if (logPanelOpen) "로그 닫기" else "로그 보기") },
-                            onClick = { logPanelOpen = !logPanelOpen; moreMenuOpen = false }
-                        )
-                        DropdownMenuItem(
-                            text = { Text("캐시 목록") },
-                            onClick = { cachePanelOpen = true; moreMenuOpen = false }
-                        )
-                        HorizontalDivider()
-                        DropdownMenuItem(
-                            text = { Text("📜 방문 기록") },
-                            onClick = { historyPanelOpen = true; moreMenuOpen = false }
-                        )
-                        DropdownMenuItem(
-                            text = { Text("⭐ 북마크") },
-                            onClick = { bookmarkPanelOpen = true; moreMenuOpen = false }
-                        )
-                        DropdownMenuItem(
-                            text = { Text(if (desktopUA) "🌐 데스크톱 UA (ON)" else "📱 모바일 UA (OFF)") },
-                            onClick = { vm.toggleDesktopUA(); moreMenuOpen = false }
-                        )
-                        DropdownMenuItem(
-                            text = { Text(if (WebPrefs.isBookmarked(ctx, urlInput)) "⭐ 북마크 제거" else "☆ 북마크 추가") },
-                            onClick = {
-                                vm.toggleBookmark(urlInput, "")
-                                moreMenuOpen = false
-                            }
-                        )
-                        DropdownMenuItem(
-                            text = { Text(if (captureOn) "캡처 중지" else "캡처 시작") },
-                            onClick = {
-                                if (captureOn) vm.stopCapture()
-                                else beginAudioCapture()
-                                moreMenuOpen = false
-                            }
-                        )
-                        DropdownMenuItem(
-                            text = { Text(if (FloatingSubtitleService.isRunning) "플로팅 자막 끄기" else "플로팅 자막 켜기") },
-                            onClick = {
-                                if (FloatingSubtitleService.isRunning) {
-                                    FloatingSubtitleService.stop(ctx)
-                                } else if (OverlayPermissionHelper.canDrawOverlays(ctx)) {
-                                    FloatingSubtitleService.start(ctx)
-                                } else {
-                                    pendingCaptureFlow = null
-                                    overlayLauncher.launch(OverlayPermissionHelper.buildSettingsIntent(ctx))
-                                }
-                                moreMenuOpen = false
-                            }
-                        )
-                    }
+                    moreMenuContent()
                 }
             }
         )
+        } else {
+            // ===== v0.8.7 웹 모드 전용 초슬림 상단 웹 바 (헤더 1줄 + 주소/탐색 1줄) =====
+            // 히어로 카드·배속 슬라이더·옵션 칩은 기본 접힘 → 웹 화면이 화면의 85% 이상을 차지한다.
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Color(0xE60B1226))
+                    .padding(horizontal = 8.dp, vertical = 1.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(modifier = Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        modifier = Modifier
+                            .size(7.dp)
+                            .clip(RoundedCornerShape(50))
+                            .background(
+                                when {
+                                    externalLiveOn || sttState.running -> SPalette.LiveGreen
+                                    captureOn -> SPalette.LiveRed
+                                    videoFound -> SPalette.Amber
+                                    else -> SPalette.TextTertiary
+                                }
+                            )
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        when {
+                            sttState.running -> "S-Player STT ${sttState.percent}%"
+                            captureOn -> "S-Player ●REC"
+                            videoFound -> "S-Player ● 영상 감지"
+                            else -> "S-Player (웹)"
+                        },
+                        color = SPalette.TextPrimary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1
+                    )
+                    if (externalLiveOn) {
+                        Spacer(Modifier.width(6.dp))
+                        GlassBadge(
+                            text = "LIVE",
+                            tint = SPalette.LiveGreen,
+                            dotColor = SPalette.LiveGreen,
+                            dotAlpha = liveDotAlpha,
+                            background = Color(0x4D052E22),
+                            borderColor = Color(0x6634D399),
+                            fontSize = 9,
+                            horizontalPadding = 6.dp,
+                            verticalPadding = 1.dp
+                        )
+                    }
+                }
+                SlimWebIconButton(
+                    label = WebLayoutPolicy.toolsToggleLabel(webToolsExpanded),
+                    contentDescription = if (webToolsExpanded) "웹 도구 접기" else "웹 도구 펼치기",
+                    onClick = { webToolsExpanded = !webToolsExpanded },
+                    active = webToolsExpanded,
+                    size = 30.dp,
+                    fontSize = 14
+                )
+                Spacer(Modifier.width(4.dp))
+                SlimWebIconButton(
+                    label = "🐞",
+                    contentDescription = if (logPanelOpen) "로그 닫기" else "로그 보기",
+                    onClick = { logPanelOpen = !logPanelOpen },
+                    active = logPanelOpen,
+                    size = 30.dp,
+                    fontSize = 12
+                )
+                Spacer(Modifier.width(4.dp))
+                Box {
+                    SlimWebIconButton(
+                        label = "⋮",
+                        contentDescription = "더보기",
+                        onClick = { moreMenuOpen = true },
+                        size = 30.dp,
+                        fontSize = 15
+                    )
+                    moreMenuContent()
+                }
+            }
+
+            if (WebLayoutPolicy.showSlimAddressBar(isWebMode = webMode, sttPanelOpen = sttPanelOpen)) {
+                val bookmarked = WebLayoutPolicy.isBookmarked(urlInput, bookmarks.map { it.url })
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    SlimWebIconButton(
+                        label = "◀",
+                        contentDescription = "뒤로",
+                        onClick = { webViewRef?.let { wv -> if (wv.canGoBack()) wv.goBack() } },
+                        enabled = webCanGoBack,
+                        size = 32.dp,
+                        fontSize = 12
+                    )
+                    SlimWebIconButton(
+                        label = "▶",
+                        contentDescription = "앞으로",
+                        onClick = { webViewRef?.let { wv -> if (wv.canGoForward()) wv.goForward() } },
+                        enabled = webCanGoForward,
+                        size = 32.dp,
+                        fontSize = 12
+                    )
+                    SlimAddressField(
+                        value = urlInput,
+                        onValueChange = { vm.onUrlInputChange(it) },
+                        onGo = { vm.navigateToInput() },
+                        showVideoStatusDot = WebLayoutPolicy.showVideoStatusDot(webMode, videoFound, sttState.running),
+                        modifier = Modifier.weight(1f)
+                    )
+                    SlimWebIconButton(
+                        label = "↻",
+                        contentDescription = "새로고침",
+                        onClick = { webViewRef?.reload() },
+                        size = 32.dp,
+                        fontSize = 14
+                    )
+                    SlimWebIconButton(
+                        label = WebLayoutPolicy.bookmarkStarSymbol(bookmarked),
+                        contentDescription = if (bookmarked) "북마크 해제" else "북마크 추가",
+                        onClick = {
+                            if (urlInput.isNotBlank()) {
+                                vm.toggleBookmark(urlInput, "")
+                                showToast(if (bookmarked) "북마크 해제" else "북마크 추가")
+                            }
+                        },
+                        tint = if (bookmarked) SPalette.Amber else SPalette.TextSecondary,
+                        active = bookmarked,
+                        size = 32.dp,
+                        fontSize = 14
+                    )
+                    SlimWebIconButton(
+                        label = if (externalLiveOn) "●" else "🎙️",
+                        contentDescription = if (externalLiveOn) "이 화면 실시간 자막 중지" else "이 화면 실시간 자막",
+                        onClick = { if (externalLiveOn) vm.stopCapture() else beginExternalLive() },
+                        tint = if (externalLiveOn) SPalette.LiveGreen else SPalette.TextSecondary,
+                        active = externalLiveOn,
+                        size = 32.dp,
+                        fontSize = 13
+                    )
+                }
+            }
+        }
+
 
         // Whisper 모델 서브메뉴
         DropdownMenu(
@@ -428,6 +654,8 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
         }
 
         // ===== 외부 브라우저/앱 실시간 자막 바로 시작 (그라디언트 히어로 패널) =====
+        // 웹 모드에서는 기본 숨김 — 상단 ⚙(또는 ⋮) 웹 도구 펼침 시에만 크게 표시
+        if (WebLayoutPolicy.showExpandedControls(webMode, webToolsExpanded)) {
         SPlayerPanel(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
             shape = RoundedCornerShape(22.dp),
@@ -583,8 +811,10 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
             }
         }
 
+        }
+
         // ===== 모델 저장 폴더 미지정 안내 =====
-        if (!modelFolderReady) {
+        if (!modelFolderReady && (!webMode || webToolsExpanded)) {
             SPlayerPanel(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
                 gradient = listOf(Color(0xFF2A2113), Color(0xFF14100B)),
@@ -614,7 +844,7 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
         }
 
         // ===== Whisper 모델 미설치 배너 (클라우드는 스킵) =====
-        if (!whisperModel.model.isCloud && modelFolderReady && !whisperModel.installed) {
+        if (!whisperModel.model.isCloud && modelFolderReady && !whisperModel.installed && (!webMode || webToolsExpanded)) {
             SPlayerPanel(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
                 contentPadding = PaddingValues(13.dp)
@@ -670,63 +900,7 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
             }
         }
 
-        // ===== WebView 에서 감지된 미디어 스트림(.m3u8 / .mp4) → 앱 내 플레이어(무음 자막 포함) 원탭 전환 =====
-        if (mode == PlayerMode.WEBVIEW && detectedMediaUrl != null) {
-            val mediaUrl = detectedMediaUrl!!
-            SPlayerPanel(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
-                gradient = listOf(Color(0xFF112A3A), Color(0xFF0A1224)),
-                borderColors = listOf(Color(0x6638BDF8), Color(0x1F38BDF8)),
-                elevation = 10.dp,
-                spotColor = SPalette.Sky,
-                contentPadding = PaddingValues(13.dp)
-            ) {
-                Text(
-                    "🎬 미디어 스트림 감지 — 앱 플레이어로 바로 보기",
-                    fontWeight = FontWeight.Bold,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = SPalette.TextPrimary
-                )
-                Text(
-                    mediaUrl,
-                    fontSize = 10.sp,
-                    maxLines = 1,
-                    color = SPalette.TextTertiary
-                )
-                Spacer(Modifier.height(8.dp))
-                GradientPillButton(
-                    text = "🔇 무음 자막으로 보기",
-                    onClick = { vm.playMediaInApp(mediaUrl, silent = true) },
-                    modifier = Modifier.fillMaxWidth(),
-                    height = 38.dp,
-                    fontSize = 12
-                )
-                Spacer(Modifier.height(6.dp))
-                GhostPillButton(
-                    text = "▶ 앱 플레이어로 보기",
-                    onClick = { vm.playMediaInApp(mediaUrl, silent = false) },
-                    modifier = Modifier.fillMaxWidth(),
-                    height = 36.dp,
-                    fontSize = 12
-                )
-            }
-        }
-
-        // 웹에서 영상 발견됐지만 재생 안 됨 안내
-        if (mode == PlayerMode.WEBVIEW && videoFound && !sttState.running) {
-            SPlayerPanel(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
-                contentPadding = PaddingValues(12.dp)
-            ) {
-                Text(
-                    "영상을 재생하면 자막이 시작됩니다",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = SPalette.TextSecondary,
-                    modifier = Modifier.fillMaxWidth()
-                )
-            }
-        }
-
+        // (v0.8.7) 미디어 스트림 감지 안내는 레이아웃을 밀지 않는 1줄 플로팅 캡슐 배너로 이동 (Box 내부)
         // STT 진행률 (실행 중)
         AnimatedVisibility(visible = sttState.running) {
             Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp)) {
@@ -745,33 +919,8 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
             }
         }
 
-        // 주소창
-        if (mode == PlayerMode.WEBVIEW && !sttPanelOpen) {
-            OutlinedTextField(
-                value = urlInput,
-                onValueChange = { vm.onUrlInputChange(it) },
-                singleLine = true,
-                shape = RoundedCornerShape(16.dp),
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedTextColor = SPalette.TextPrimary,
-                    unfocusedTextColor = SPalette.TextPrimary,
-                    focusedContainerColor = Color(0xB3101A36),
-                    unfocusedContainerColor = Color(0xB3101A36),
-                    focusedBorderColor = SPalette.IndigoLight,
-                    unfocusedBorderColor = Color(0x553B4A78),
-                    cursorColor = SPalette.IndigoLight,
-                    focusedPlaceholderColor = SPalette.TextTertiary,
-                    unfocusedPlaceholderColor = SPalette.TextTertiary
-                ),
-                placeholder = { Text("URL 또는 검색어") },
-                keyboardOptions = KeyboardOptions(
-                    keyboardType = KeyboardType.Uri,
-                    imeAction = ImeAction.Go
-                ),
-                keyboardActions = KeyboardActions(onGo = { vm.navigateToInput() }),
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)
-            )
-
+        // ===== 웹 도구 펼침 시: 탐색 칩·바로가기 칩 (기본 접힘, ⚙ / ⋮ 로만 펼침) =====
+        if (webMode && webToolsExpanded && !sttPanelOpen) {
             // ===== 웹 탐색 바: 뒤로 / 앞으로 / 새로고침 / 데스크톱 모드 / URL 복사 =====
             Row(
                 modifier = Modifier
@@ -866,7 +1015,8 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
             }
         }
 
-        // 배속 슬라이더
+        // 배속 슬라이더 (웹 모드에서는 기본 숨김 — ⚙ 웹 도구 펼침 시에만 표시)
+        if (WebLayoutPolicy.showExpandedControls(webMode, webToolsExpanded)) {
         Row(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -886,6 +1036,8 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                 modifier = Modifier.weight(1f)
             )
             Text("4x", style = MaterialTheme.typography.labelMedium, color = SPalette.TextSecondary)
+        }
+
         }
 
         // ===== 자막 컨트롤 (플레이어 모드일 때만) =====
@@ -1005,7 +1157,7 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
             }
         }
 
-        Box(modifier = Modifier.weight(1f)) {
+        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
             if (sttPanelOpen) {
                 // STT 결과 패널
                 Column(modifier = Modifier.fillMaxSize().background(Color(0xFF0B1126))) {
@@ -1188,6 +1340,19 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                                 .padding(horizontal = 14.dp, vertical = 8.dp)
                         )
                     }
+                }
+
+                // ===== v0.8.7: 미디어 스트림 감지 — 레이아웃을 밀지 않는 1줄 플로팅 캡슐 배너 =====
+                if (WebLayoutPolicy.showMediaCapsule(webMode, detectedMediaUrl, sttPanelOpen)) {
+                    val mediaUrl = detectedMediaUrl!!
+                    MediaCapsuleBanner(
+                        onSilent = { vm.playMediaInApp(mediaUrl, silent = true) },
+                        onPlay = { vm.playMediaInApp(mediaUrl, silent = false) },
+                        onDismiss = { vm.clearDetectedMediaUrl() },
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(horizontal = 8.dp, vertical = 10.dp)
+                    )
                 }
             }
         }
@@ -1435,5 +1600,163 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                 }
             }
         )
+    }
+}
+
+
+// ============================================================================
+// v0.8.7 앱 내 웹 풀사이즈·스크롤 개선용 초슬림 웹 바 컴포넌트
+// ============================================================================
+
+/** 초슬림 웹 바 아이콘 버튼(30~32dp) — Material IconButton(48dp)보다 작아 상단 크롬을 줄인다. */
+@Composable
+private fun SlimWebIconButton(
+    label: String,
+    contentDescription: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    active: Boolean = false,
+    tint: Color = SPalette.TextSecondary,
+    size: Dp = 32.dp,
+    fontSize: Int = 13
+) {
+    val shape = RoundedCornerShape(50)
+    Box(
+        modifier = modifier
+            .size(size)
+            .clip(shape)
+            .background(
+                when {
+                    active -> Color(0x554F46E5)
+                    enabled -> Color(0x26FFFFFF)
+                    else -> Color(0x0AFFFFFF)
+                }
+            )
+            .border(1.dp, if (active) Color(0x66A5B4FC) else Color(0x26A5B4FC), shape)
+            .clickable(enabled = enabled, onClickLabel = contentDescription, onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = label,
+            color = when {
+                !enabled -> SPalette.TextTertiary.copy(alpha = 0.35f)
+                active -> SPalette.TextPrimary
+                else -> tint
+            },
+            fontSize = fontSize.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1
+        )
+    }
+}
+
+/** 1줄 슬림 주소/검색 입력칸 (34dp). 영상 감지 시 앞에 작은 상태 점을 띄운다. */
+@Composable
+private fun SlimAddressField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    onGo: () -> Unit,
+    modifier: Modifier = Modifier,
+    showVideoStatusDot: Boolean = false
+) {
+    val shape = RoundedCornerShape(50)
+    Row(
+        modifier = modifier
+            .height(34.dp)
+            .clip(shape)
+            .background(Color(0xB3101A36))
+            .border(1.dp, Color(0x553B4A78), shape)
+            .padding(horizontal = 10.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        if (showVideoStatusDot) {
+            Box(
+                modifier = Modifier
+                    .size(6.dp)
+                    .clip(RoundedCornerShape(50))
+                    .background(SPalette.LiveGreen)
+            )
+            Spacer(Modifier.width(5.dp))
+        }
+        BasicTextField(
+            value = value,
+            onValueChange = onValueChange,
+            singleLine = true,
+            textStyle = TextStyle(color = SPalette.TextPrimary, fontSize = 12.sp),
+            cursorBrush = SolidColor(SPalette.IndigoLight),
+            keyboardOptions = KeyboardOptions(
+                keyboardType = KeyboardType.Uri,
+                imeAction = ImeAction.Go
+            ),
+            keyboardActions = KeyboardActions(onGo = { onGo() }),
+            modifier = Modifier.weight(1f),
+            decorationBox = { innerTextField ->
+                if (value.isEmpty()) {
+                    Text(
+                        WebLayoutPolicy.addressPlaceholder(),
+                        color = SPalette.TextTertiary,
+                        fontSize = 12.sp,
+                        maxLines = 1
+                    )
+                }
+                innerTextField()
+            }
+        )
+    }
+}
+
+/** 미디어 스트림 감지 1줄 플로팅 캡슐: 🎬 스트림 감지 · [🔇 무음 자막] [▶ 재생] [✕] */
+@Composable
+private fun MediaCapsuleBanner(
+    onSilent: () -> Unit,
+    onPlay: () -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val shape = RoundedCornerShape(50)
+    Row(
+        modifier = modifier
+            .shadow(10.dp, shape, clip = false, ambientColor = Color.Black, spotColor = SPalette.Sky)
+            .clip(shape)
+            .background(Color(0xEB0B1226))
+            .border(1.dp, Color(0x8038BDF8), shape)
+            .padding(start = 12.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            WebLayoutPolicy.mediaCapsuleTitle(),
+            color = SPalette.TextPrimary,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1
+        )
+        Spacer(Modifier.width(8.dp))
+        CapsuleTextButton(WebLayoutPolicy.mediaCapsuleSilentLabel(), onSilent, tint = SPalette.Sky)
+        Spacer(Modifier.width(4.dp))
+        CapsuleTextButton(WebLayoutPolicy.mediaCapsulePlayLabel(), onPlay, tint = SPalette.TextPrimary)
+        Spacer(Modifier.width(4.dp))
+        CapsuleTextButton("✕", onDismiss, tint = SPalette.TextSecondary)
+    }
+}
+
+@Composable
+private fun CapsuleTextButton(
+    text: String,
+    onClick: () -> Unit,
+    tint: Color = SPalette.TextPrimary
+) {
+    val shape = RoundedCornerShape(50)
+    Box(
+        modifier = Modifier
+            .height(26.dp)
+            .clip(shape)
+            .background(Color(0x33FFFFFF))
+            .border(1.dp, Color(0x40A5B4FC), shape)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 9.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(text, color = tint, fontSize = 10.sp, fontWeight = FontWeight.Bold, maxLines = 1)
     }
 }
