@@ -108,6 +108,14 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     private val _subtitleOffset = MutableStateFlow(0f)
     val subtitleOffset: StateFlow<Float> = _subtitleOffset
 
+    // ===== 외부 브라우저/앱 배속 재생 역배속 보정 (1.0x / 1.25x / 1.5x / 2.0x) =====
+    private val _speedCorrection = MutableStateFlow(SpeedCorrection.current)
+    val speedCorrection: StateFlow<Float> = _speedCorrection
+
+    // ===== 외부 브라우저/앱 원탭 라이브 자막 모드 실행 상태 =====
+    private val _externalLiveOn = MutableStateFlow(false)
+    val externalLiveOn: StateFlow<Boolean> = _externalLiveOn
+
     // ===== 실시간 자막 트랙 (오버레이용) =====
     private val _subtitleTrack = MutableStateFlow<List<SubtitlePipeline.Segment>>(emptyList())
     val subtitleTrack: StateFlow<List<SubtitlePipeline.Segment>> = _subtitleTrack
@@ -149,12 +157,22 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     @Volatile
     private var pipeline: TranslationPipeline? = null
 
+    // 플로팅 자막창 버튼 등 다른 화면에서 배속 보정이 바뀌면 VM 상태/엔진에 즉시 반영
+    private val speedListener: (Float) -> Unit = { v ->
+        _speedCorrection.value = v
+        pipeline?.setSpeedCorrection(v)
+        FloatingSubtitleService.syncSpeedCorrection(v)
+    }
+
     // 세그먼트 버퍼
     private val segmentBuffer = mutableListOf<SubtitlePipeline.Segment>()
     private var lastEmitAt = 0L
     private val emitThrottleMs = 300L
 
     init {
+        // 저장된 역배속 보정 값을 먼저 복원한 뒤 파이프라인을 만든다.
+        _speedCorrection.value = StretchPrefs.load(app)
+        SpeedCorrection.addListener(speedListener)
         refreshModelStatus()
         refreshWhisperStatus()
         refreshModelFolder()
@@ -471,7 +489,21 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     fun setSourceLang(lang: SttSourceLang) {
         _sourceLang.value = lang
         _detectedLang.value = null
+        // LiveSttEngine 은 sourceLangProvider 로 _sourceLang 을 매 발화마다 읽으므로 즉시 반영된다.
         LogBus.log("VM", "sourceLang=${lang.code}")
+    }
+
+    // ============ 외부 배속 보정 ============
+    fun setSpeedCorrection(speed: Float) {
+        // StretchPrefs.save → SpeedCorrection.update → speedListener 가 Flow/엔진/플로팅 창까지 즉시 동기화
+        val v = StretchPrefs.save(getApplication(), speed)
+        _speedCorrection.value = v
+        FloatingSubtitleService.syncSpeedCorrection(v)
+        LogBus.log("VM", "배속 보정 ${SpeedCorrection.buttonLabel(v)}")
+    }
+
+    fun cycleSpeedCorrection() {
+        setSpeedCorrection(SpeedCorrection.next(_speedCorrection.value))
     }
 
     fun runLocalStt(uri: Uri) {
@@ -600,14 +632,21 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         val lang = _modelStatus.value.language
         val installed = ModelDownloader.isInstalled(getApplication(), lang)
         _modelStatus.update { it.copy(installed = installed, error = null) }
-        if (installed) createPipeline(lang)
+        // 실시간 캡처(LiveSttEngine)는 Groq Whisper 를 쓰므로 Vosk 모델 설치 여부와 무관하게
+        // 항상 파이프라인을 준비한다. (모델 미설치 상태에서도 원탭 외부 자막이 바로 동작)
+        createPipeline(lang)
     }
 
     private fun createPipeline(lang: SttLanguage) {
         pipeline?.close()
-        pipeline = TranslationPipeline(getApplication(), lang) { original, translated, isFinal ->
+        pipeline = TranslationPipeline(
+            context = getApplication(),
+            language = lang,
+            sourceLangProvider = { _sourceLang.value.code }
+        ) { original, translated, isFinal ->
             _subtitle.value = SubtitleCue(original, translated, isFinal)
         }
+        pipeline?.setSpeedCorrection(_speedCorrection.value)
     }
 
     fun selectLanguage(lang: SttLanguage) {
@@ -644,9 +683,35 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         _captureOn.value = true
     }
 
+    /**
+     * 외부 브라우저/앱용 원탭 라이브 자막 모드.
+     * 오버레이 권한 확인(화면단) → MediaProjection 승인 직후 이 함수가 호출되면
+     * 시스템 오디오 캡처 + 플로팅 자막창 + 선택한 언어/배속 보정을 한 번에 시작한다.
+     */
+    fun startExternalLive(resultCode: Int, data: Intent) {
+        val ctx = getApplication<Application>()
+        pipeline?.setSpeedCorrection(_speedCorrection.value)
+        startCapture(resultCode, data)
+        if (OverlayPermissionHelper.canDrawOverlays(ctx)) {
+            FloatingSubtitleService.start(ctx)
+            _externalLiveOn.value = true
+            LogBus.log(
+                "LIVE",
+                "외부 브라우저/앱 실시간 자막 시작 (lang=${_sourceLang.value.code}, 보정=${SpeedCorrection.buttonLabel(_speedCorrection.value)})"
+            )
+        } else {
+            LogBus.log("LIVE", "오버레이 권한 없음 — 플로팅 자막창을 띄울 수 없습니다")
+        }
+    }
+
     fun stopCapture() {
         val ctx = getApplication<Application>()
         ctx.stopService(Intent(ctx, AudioCaptureService::class.java))
+        if (_externalLiveOn.value) {
+            FloatingSubtitleService.stop(ctx)
+            _externalLiveOn.value = false
+        }
+        pipeline?.reset()
         _captureOn.value = false
         _rawLevel.value = 0f
         _outLevel.value = 0f
@@ -684,6 +749,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
     override fun onCleared() {
         super.onCleared()
+        SpeedCorrection.removeListener(speedListener)
         pipeline?.close()
         pipeline = null
         AudioCaptureService.onSamples = null

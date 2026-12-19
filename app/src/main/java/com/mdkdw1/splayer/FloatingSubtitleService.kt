@@ -21,6 +21,7 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.TextView
 import kotlin.math.roundToInt
@@ -32,6 +33,7 @@ import kotlin.math.roundToInt
  * - 터치 잠금 모드: 영상 조작을 방해하지 않음 (알림에서 해제)
  * - 설정(글자 크기/배경/표시 모드)은 서비스 재시작 후에도 유지
  * - 1.5x 이상 배속 재생 시 다음 줄 미리보기 표시 지원
+ * - 외부 브라우저/앱 배속 재생 보정 버튼(1.0x → 1.25x → 1.5x → 2.0x 순환, SharedPreferences 저장)
  */
 class FloatingSubtitleService : Service() {
 
@@ -83,6 +85,17 @@ class FloatingSubtitleService : Service() {
         }
 
         /**
+         * 플레이어 화면 카드 등에서 배속 보정 값이 바뀌면 실행 중인 플로팅 창 버튼도 즉시 동기화한다.
+         */
+        fun syncSpeedCorrection(speed: Float) {
+            val svc = instance ?: return
+            svc.mainHandler.post {
+                svc.speedCorrection = SpeedCorrection.normalize(speed)
+                svc.applySpeedButton()
+            }
+        }
+
+        /**
          * 실시간 캡처 또는 배속 재생 ExoPlayer 에서 호출하여 플로팅 자막 즉시 갱신.
          */
         fun updateCue(
@@ -108,6 +121,7 @@ class FloatingSubtitleService : Service() {
     private var translatedTextView: TextView? = null
     private var nextPreviewTextView: TextView? = null
     private var speedBadgeView: TextView? = null
+    private var speedBtn: TextView? = null
     private var modeBtn: TextView? = null
     private var opacityBtn: TextView? = null
     private var lockBtn: TextView? = null
@@ -116,6 +130,8 @@ class FloatingSubtitleService : Service() {
     private var bgAlpha: Int = 205 // 0~255
     private var displayMode: DisplayMode = DisplayMode.DUAL
     private var touchLocked: Boolean = false
+    // 외부 브라우저/앱 배속 재생 역배속 보정 값 (1.0x ~ 2.0x)
+    private var speedCorrection: Float = 1.0f
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -159,6 +175,8 @@ class FloatingSubtitleService : Service() {
         displayMode = try {
             DisplayMode.valueOf(p.getString("display_mode", DisplayMode.DUAL.name) ?: DisplayMode.DUAL.name)
         } catch (_: Exception) { DisplayMode.DUAL }
+        // 역배속 보정 값 복원 (같은 prefs 파일의 speed_correction 키, 전역 SpeedCorrection.current 에도 반영)
+        speedCorrection = StretchPrefs.load(this)
     }
 
     private fun savePrefs() {
@@ -227,7 +245,13 @@ class FloatingSubtitleService : Service() {
             setTextColor(Color.rgb(161, 161, 170))
             textSize = 11f
             setTypeface(typeface, Typeface.BOLD)
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setPadding(0, 0, dp(4), 0)
+        }
+
+        // 컨트롤 줄: 버튼이 늘어나도 잘리지 않도록 가로 스크롤로 감싼다.
+        val controls = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
         }
 
         speedBadgeView = TextView(this).apply {
@@ -236,6 +260,13 @@ class FloatingSubtitleService : Service() {
             textSize = 11f
             visibility = View.GONE
             setPadding(dp(6), 0, dp(6), 0)
+        }
+
+        // 배속 순환 버튼: 1.0x → 1.25x → 1.5x → 2.0x → 1.0x (SharedPreferences 저장 + 엔진/VM 즉시 반영)
+        speedBtn = makeControlButton(SpeedCorrection.buttonLabel(speedCorrection)) {
+            speedCorrection = StretchPrefs.cycleAndSave(this@FloatingSubtitleService)
+            applySpeedButton()
+            LogBus.log(TAG, "배속 보정 버튼 → ${SpeedCorrection.buttonLabel(speedCorrection)}")
         }
 
         modeBtn = makeControlButton(modeLabel()) {
@@ -280,14 +311,24 @@ class FloatingSubtitleService : Service() {
         }
 
         header.addView(titleView)
-        header.addView(speedBadgeView)
-        header.addView(modeBtn)
-        header.addView(decBtn)
-        header.addView(incBtn)
-        header.addView(opacityBtn)
-        header.addView(lockBtn)
-        header.addView(closeBtn)
+        controls.addView(speedBadgeView)
+        controls.addView(speedBtn)
+        controls.addView(modeBtn)
+        controls.addView(decBtn)
+        controls.addView(incBtn)
+        controls.addView(opacityBtn)
+        controls.addView(lockBtn)
+        controls.addView(closeBtn)
+        val controlsScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(controls)
+        }
+        header.addView(
+            controlsScroll,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        )
         headerBar = header
+        applySpeedButton()
 
         // === 자막 텍스트 영역 ===
         originalTextView = TextView(this).apply {
@@ -340,6 +381,25 @@ class FloatingSubtitleService : Service() {
         DisplayMode.DUAL -> "이중"
         DisplayMode.TRANSLATED_ONLY -> "번역"
         DisplayMode.ORIGINAL_ONLY -> "원문"
+    }
+
+    /** 선택된 배속 보정 값을 버튼에 반영한다. 1.0x 초과면 호박색 굵은 글씨 + 배지 배경으로 명확히 표시. */
+    private fun applySpeedButton() {
+        val btn = speedBtn ?: return
+        val active = SpeedCorrection.isActive(speedCorrection)
+        btn.text = SpeedCorrection.buttonLabel(speedCorrection)
+        btn.setTextColor(if (active) Color.rgb(251, 191, 36) else Color.rgb(228, 228, 231))
+        btn.setTypeface(Typeface.DEFAULT, if (active) Typeface.BOLD else Typeface.NORMAL)
+        if (active) {
+            btn.background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(6).toFloat()
+                setColor(Color.argb(70, 251, 191, 36))
+                setStroke(dp(1), Color.argb(190, 251, 191, 36))
+            }
+        } else {
+            btn.background = null
+        }
     }
 
     private fun makeControlButton(label: String, onClick: () -> Unit): TextView {

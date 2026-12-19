@@ -1,5 +1,6 @@
 package com.mdkdw1.splayer
 
+import com.mdkdw1.splayer.audio.TimeStretcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -14,6 +15,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.abs
 import kotlin.math.sqrt
 
 /**
@@ -25,6 +27,12 @@ import kotlin.math.sqrt
  * 3) Groq whisper-large-v3 로 초저지연 STT
  * 4) TexTraTranslator -> GoogleTranslator 자동 폴백 번역
  * 5) 인앱 SubtitleCue + FloatingSubtitleService 동시 전송
+ *
+ * 외부 브라우저/앱 배속 재생 보정:
+ * - 캡처 직후(VAD 진입 전) [TimeStretcher] 를 통과시켜 1.25x/1.5x/2.0x 입력을
+ *   피치 유지한 채 1.0x 타임라인으로 실시간 스트리치한다.
+ * - 배속 값은 [SpeedCorrection.current] 를 따르며(플로팅 창 버튼/화면 카드에서 즉시 변경),
+ *   1.0x 이면 스트레처는 바이패스된다.
  */
 class LiveSttEngine(
     private val sourceLangCode: () -> String,
@@ -54,9 +62,38 @@ class LiveSttEngine(
     }
 
     private data class Utterance(val samples: FloatArray, val sampleRate: Int)
+    private data class GroqResult(val text: String, val language: String?)
 
-    private val queue = Channel<Utterance>(capacity = 8)
+    // 2.0x 역배속 시 1.0x PCM 생성량이 2배이므로 큐 여유를 8 → 16 으로 늘려 지연 누적을 흡수한다.
+    private val queue = Channel<Utterance>(capacity = 16)
     private val droppedCount = AtomicLong(0)
+
+    // 오디오 캡처 직후(VAD 전) 1.0x 타임라인으로 되돌리는 스트리밍 타임 스트레처
+    private val stretcher = TimeStretcher()
+
+    /** 배속 보정 값 즉시 적용 (TimeStretcher). 1.0x 이면 바이패스. */
+    fun setSpeedCorrection(speed: Float) {
+        val prev = stretcher.currentSpeed
+        stretcher.setSpeed(speed)
+        if (abs(stretcher.currentSpeed - prev) > 0.0001f) {
+            LogBus.log(
+                TAG,
+                "역배속 보정 %.2fx (%s)".format(
+                    stretcher.currentSpeed,
+                    if (stretcher.isBypass) "바이패스" else "WSOLA 스트리밍"
+                )
+            )
+        }
+    }
+
+    val speedCorrection: Float get() = stretcher.currentSpeed
+
+    private fun syncSpeedCorrection() {
+        val target = SpeedCorrection.current
+        if (abs(target - stretcher.currentSpeed) > 0.0001f) {
+            setSpeedCorrection(target)
+        }
+    }
 
     private val bufferLock = Any()
     private val sampleBuffer = ArrayList<Float>(48000 * 6)
@@ -76,8 +113,14 @@ class LiveSttEngine(
     fun pushSamples(samples: FloatArray, sampleRate: Int) {
         if (samples.isEmpty()) return
 
-        val rms = computeRms(samples)
-        val durationMs = (samples.size * 1000L) / sampleRate.coerceAtLeast(1)
+        // 외부 배속 재생 보정: VAD/문장 분할 전에 1.0x 타임라인으로 스트리치한다.
+        // (1.0x 이면 바이패스 — 입력 배열을 그대로 돌려받아 오버헤드 없음)
+        syncSpeedCorrection()
+        val processed = stretcher.process(samples, sampleRate)
+        if (processed.isEmpty()) return
+
+        val rms = computeRms(processed)
+        val durationMs = (processed.size * 1000L) / sampleRate.coerceAtLeast(1)
 
         var toFlush: Utterance? = null
         synchronized(bufferLock) {
@@ -91,7 +134,7 @@ class LiveSttEngine(
             }
 
             if (speechDetectedInChunk) {
-                for (s in samples) sampleBuffer.add(s)
+                for (s in processed) sampleBuffer.add(s)
                 chunkAccumMs += durationMs
             }
 
@@ -120,6 +163,7 @@ class LiveSttEngine(
     }
 
     fun reset() {
+        stretcher.reset()
         synchronized(bufferLock) {
             sampleBuffer.clear()
             speechDetectedInChunk = false
@@ -152,8 +196,8 @@ class LiveSttEngine(
         val tgtLang = targetLangCode()
 
         // 1) Groq STT 호출
-        val transcript = callGroqWhisper(wavBytes, srcLang, apiKey) ?: return
-        val cleaned = transcript.trim()
+        val groq = callGroqWhisper(wavBytes, srcLang, apiKey) ?: return
+        val cleaned = groq.text.trim()
         if (isHallucination(cleaned)) return
 
         // 원문 즉시 표시 (isFinal = false)
@@ -163,10 +207,12 @@ class LiveSttEngine(
         }
 
         // 2) 번역 (TexTra 우선 -> Google 폴백)
-        val translated = if (srcLang != "auto" && srcLang == tgtLang) {
+        // 자동 감지(기본)일 때는 Groq 이 알려준 감지 언어를 번역 원문 언어로 쓴다.
+        val actualSource = SubtitleTextUtils.resolveSourceLang(srcLang, groq.language)
+        val translated = if (actualSource != "auto" && actualSource == tgtLang) {
             cleaned
         } else {
-            Translator.translate(cleaned, tgtLang, srcLang).ifBlank { cleaned }
+            Translator.translate(cleaned, tgtLang, actualSource).ifBlank { cleaned }
         }
 
         // 3) 인앱 & 플로팅 자막 최종 갱신
@@ -176,7 +222,7 @@ class LiveSttEngine(
         }
     }
 
-    private fun callGroqWhisper(wavBytes: ByteArray, language: String, apiKey: String): String? {
+    private fun callGroqWhisper(wavBytes: ByteArray, language: String, apiKey: String): GroqResult? {
         val bodyBuilder = MultipartBody.Builder()
             .setType(MultipartBody.FORM)
             .addFormDataPart(
@@ -185,7 +231,8 @@ class LiveSttEngine(
                 wavBytes.toRequestBody("audio/wav".toMediaType())
             )
             .addFormDataPart("model", MODEL)
-            .addFormDataPart("response_format", "json")
+            // verbose_json 이면 text 와 함께 감지 언어(language) 를 돌려줘 자동 모드 번역에 쓴다.
+            .addFormDataPart("response_format", "verbose_json")
             .addFormDataPart("temperature", "0")
 
         if (language != "auto") {
@@ -208,7 +255,11 @@ class LiveSttEngine(
                         if (resp.code in 500..599 && attempt == 0) return@use
                         return null
                     }
-                    return JSONObject(body).optString("text", "")
+                    val json = JSONObject(body)
+                    val detected = if (json.has("language") && !json.isNull("language")) {
+                        json.optString("language", "").takeIf { it.isNotBlank() }
+                    } else null
+                    return GroqResult(json.optString("text", ""), detected)
                 }
             } catch (e: Exception) {
                 LogBus.log(TAG, "Groq 예외: ${e.message}")

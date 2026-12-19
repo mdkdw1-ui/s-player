@@ -5,22 +5,38 @@ import android.content.Context
 /**
  * 기존 스텁 TranslationPipeline.kt 의 완성형 교체본.
  * AudioCaptureService.onSamples -> LiveSttEngine -> 인앱 SubtitleCue + FloatingSubtitleService
+ *
+ * 실시간 캡처(Groq Whisper)는 Vosk 모델과 무관하게 동작하며,
+ * 입력 언어는 [sourceLangProvider] 로 매 발화마다 최신 선택값(자동/영/중/일)을 읽는다.
  */
 class TranslationPipeline(
     context: Context,
     private val language: SttLanguage,
     private val targetLang: String = "ko",
+    private val sourceLangProvider: () -> String = { language.code },
     private val onResult: (original: String, translated: String, isFinal: Boolean) -> Unit
 ) {
     private val engine = LiveSttEngine(
-        sourceLangCode = { language.code },
+        sourceLangCode = sourceLangProvider,
         targetLangCode = { targetLang },
         onResult = onResult
     )
 
+    init {
+        // 저장되어 있던 배속 보정 값(1.0x ~ 2.0x)을 즉시 반영
+        engine.setSpeedCorrection(SpeedCorrection.current)
+    }
+
     fun push(samples: FloatArray, sampleRate: Int = 48000) {
         engine.pushSamples(samples, sampleRate)
     }
+
+    /** 외부 브라우저/앱 배속 보정 값 즉시 반영 (1.0x 이면 바이패스). */
+    fun setSpeedCorrection(speed: Float) {
+        engine.setSpeedCorrection(speed)
+    }
+
+    fun speedCorrection(): Float = engine.speedCorrection
 
     fun reset() {
         engine.reset()

@@ -10,6 +10,8 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -33,6 +35,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
@@ -72,6 +75,8 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
     val subtitleTrack by vm.subtitleTrack.collectAsState()
     val playbackPositionState = vm.playbackPositionMs.collectAsState()
     val streamingStt by vm.streamingStt.collectAsState()
+    val speedCorrection by vm.speedCorrection.collectAsState()
+    val externalLiveOn by vm.externalLiveOn.collectAsState()
 
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var langMenuOpen by remember { mutableStateOf(false) }
@@ -83,20 +88,49 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
     var sourceLangMenuOpen by remember { mutableStateOf(false) }
     var historyPanelOpen by remember { mutableStateOf(false) }
     var bookmarkPanelOpen by remember { mutableStateOf(false) }
+    // 원탭 외부 자막 시작 과정(오버레이 권한 → MediaProjection 승인)이 진행 중인지
+    var pendingExternalLive by remember { mutableStateOf(false) }
 
     val lowVolume = captureOn && rawLevel in 0.0001f..0.005f
     val silence = captureOn && rawLevel <= 0.0001f
 
     val captureLauncher = rememberCapturePermissionLauncher(
-        onGranted = { code, data -> vm.startCapture(code, data) },
-        onDenied = { LogBus.log("CAP", "권한 거부됨") }
+        onGranted = { code, data ->
+            if (pendingExternalLive) {
+                pendingExternalLive = false
+                vm.startExternalLive(code, data)
+            } else {
+                vm.startCapture(code, data)
+            }
+        },
+        onDenied = {
+            pendingExternalLive = false
+            LogBus.log("CAP", "권한 거부됨")
+        }
     )
 
     val overlayLauncher = rememberOverlayPermissionLauncher { granted ->
         if (granted) {
-            FloatingSubtitleService.start(ctx)
+            if (pendingExternalLive) {
+                // 오버레이 권한을 얻은 뒤 바로 MediaProjection 승인으로 이어진다.
+                captureLauncher.launch(buildCaptureIntent(ctx))
+            } else {
+                FloatingSubtitleService.start(ctx)
+            }
         } else {
+            pendingExternalLive = false
             LogBus.log("UI", "오버레이 권한 거부됨")
+        }
+    }
+
+    // 원탭 외부 브라우저/앱 실시간 자막: 오버레이 권한 → 오디오 캡처 → 플로팅 자막창
+    val beginExternalLive: () -> Unit = {
+        if (!OverlayPermissionHelper.canDrawOverlays(ctx)) {
+            pendingExternalLive = true
+            overlayLauncher.launch(OverlayPermissionHelper.buildSettingsIntent(ctx))
+        } else {
+            pendingExternalLive = true
+            captureLauncher.launch(buildCaptureIntent(ctx))
         }
     }
 
@@ -274,6 +308,108 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                     text = { Text("${lang.displayName} (${lang.approxMb}MB)") },
                     onClick = { vm.selectLanguage(lang); langMenuOpen = false }
                 )
+            }
+        }
+
+        // ===== 외부 브라우저/앱 실시간 자막 바로 시작 (원탭 카드) =====
+        Card(
+            colors = CardDefaults.cardColors(
+                containerColor = MaterialTheme.colorScheme.primaryContainer
+            ),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp)
+        ) {
+            Column(modifier = Modifier.padding(12.dp)) {
+                Text(
+                    "🌐 외부 브라우저/앱 실시간 자막",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    "크롬·유튜브·OTT 등을 켜 둔 채 버튼 한 번만 누르면 다른 앱 위에 실시간 번역 자막을 띄웁니다.",
+                    style = MaterialTheme.typography.bodySmall
+                )
+                Spacer(Modifier.height(6.dp))
+
+                Text(
+                    "인식 언어",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    listOf(
+                        SttSourceLang.AUTO,
+                        SttSourceLang.ENGLISH,
+                        SttSourceLang.CHINESE,
+                        SttSourceLang.JAPANESE
+                    ).forEach { lang ->
+                        FilterChip(
+                            selected = sourceLang == lang,
+                            onClick = { vm.setSourceLang(lang) },
+                            label = {
+                                Text(
+                                    lang.displayName.replace(" 감지", ""),
+                                    fontSize = 11.sp
+                                )
+                            },
+                            modifier = Modifier.height(32.dp)
+                        )
+                    }
+                }
+
+                Text(
+                    "배속 보정 — 외부 영상 배속을 1.0x로 되돌림",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    SpeedCorrection.PRESETS.forEach { preset ->
+                        val selected = kotlin.math.abs(speedCorrection - preset) < 0.01f
+                        FilterChip(
+                            selected = selected,
+                            onClick = { vm.setSpeedCorrection(preset) },
+                            label = {
+                                Text(
+                                    if (preset <= 1.0f) "1.0x" else "${SpeedCorrection.label(preset)} 보정",
+                                    fontSize = 11.sp
+                                )
+                            },
+                            modifier = Modifier.height(32.dp)
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(8.dp))
+                Button(
+                    onClick = { beginExternalLive() },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        if (externalLiveOn) "● 외부 실시간 자막 실행 중 · 다시 시작"
+                        else "▶ 외부 브라우저/앱 실시간 자막 바로 시작",
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+                if (externalLiveOn) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "● 실행 중 · 언어 ${sourceLang.displayName} · 보정 ${SpeedCorrection.buttonLabel(speedCorrection)}",
+                            fontSize = 11.sp,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = { vm.stopCapture() }) {
+                            Text("중지", fontSize = 11.sp)
+                        }
+                    }
+                }
             }
         }
 
