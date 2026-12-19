@@ -5,6 +5,8 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
@@ -24,7 +26,9 @@ import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import kotlin.math.roundToInt
 
 /**
@@ -59,6 +63,13 @@ class FloatingSubtitleService : Service() {
         const val ACTION_STOP = "com.mdkdw1.splayer.ACTION_STOP_OVERLAY"
         const val ACTION_UNLOCK = "com.mdkdw1.splayer.ACTION_UNLOCK_OVERLAY"
 
+        /** 플로팅 로그 뷰 가시 영역에 보이는 최근 로그 줄 수 (대략 12~15줄). */
+        const val LOG_VIEW_LINE_COUNT = 14
+        private const val LOG_BUFFER_LINES = 80
+
+        @Volatile
+        private var pendingStatus: String? = null
+
         @Volatile
         var isRunning: Boolean = false
             private set
@@ -81,6 +92,16 @@ class FloatingSubtitleService : Service() {
             } else {
                 context.startService(intent)
             }
+        }
+
+        /**
+         * 캡처 오류/권한 상태를 플로팅 자막창 헤더 배지에 표시한다.
+         * 예: "권한 필요" (RECORD_AUDIO 미승인), "캡처 생성 오류" 등. null 이면 배지 숨김.
+         */
+        fun setStatus(status: String?) {
+            pendingStatus = status
+            val svc = instance ?: return
+            svc.mainHandler.post { svc.applyStatus(status) }
         }
 
         fun stop(context: Context) {
@@ -124,6 +145,12 @@ class FloatingSubtitleService : Service() {
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
+
+    // LogBus 리스너: 어느 스레드에서 로그가 찍히든 메인 스레드에서 플로팅 로그 뷰를 즉시 갱신한다.
+    private val logListener: (List<String>) -> Unit = { lines ->
+        mainHandler.post { if (logVisible) updateLogView(lines) }
+    }
+
     private var windowManager: WindowManager? = null
     private var rootView: LinearLayout? = null
     private var windowRootView: FrameLayout? = null
@@ -142,6 +169,12 @@ class FloatingSubtitleService : Service() {
     private var modeBtn: TextView? = null
     private var opacityBtn: TextView? = null
     private var lockBtn: TextView? = null
+    private var statusBadgeView: TextView? = null
+    private var logToggleBtn: TextView? = null
+    private var logPanel: LinearLayout? = null
+    private var logScroll: ScrollView? = null
+    private var logTextView: TextView? = null
+    private var logCountView: TextView? = null
 
     private var fontSizeSp: Float = 18f
     private var bgAlpha: Int = 205 // 0~255
@@ -149,6 +182,8 @@ class FloatingSubtitleService : Service() {
     private var touchLocked: Boolean = false
     // 컨트롤 헤더를 접어 자막만 깔끔하게 보는 슬림 모드 (SharedPreferences 저장)
     private var slimMode: Boolean = false
+    // 실시간 로그 콘솔 표시 여부 (SharedPreferences 저장, 기본 OFF → [로그] 캡슐 원탭 ON)
+    private var logVisible: Boolean = false
     // 외부 브라우저/앱 배속 재생 역배속 보정 값 (1.0x ~ 4.0x)
     private var speedCorrection: Float = 1.0f
     private var idleWaiting: Boolean = false
@@ -162,6 +197,7 @@ class FloatingSubtitleService : Service() {
         loadPrefs()
         startForegroundCompat()
         setupOverlayWindow()
+        LogBus.addListener(logListener)
         pendingCue?.let { postUpdate(it) }
         LogBus.log(TAG, "플로팅 자막창 시작")
     }
@@ -198,6 +234,7 @@ class FloatingSubtitleService : Service() {
         // 역배속 보정 값 복원 (같은 prefs 파일의 speed_correction 키, 전역 SpeedCorrection.current 에도 반영)
         speedCorrection = StretchPrefs.load(this)
         slimMode = p.getBoolean("slim_mode", false)
+        logVisible = p.getBoolean("show_log", false)
     }
 
     private fun savePrefs() {
@@ -206,6 +243,7 @@ class FloatingSubtitleService : Service() {
             .putInt("bg_alpha", bgAlpha)
             .putString("display_mode", displayMode.name)
             .putBoolean("slim_mode", slimMode)
+            .putBoolean("show_log", logVisible)
             .apply()
     }
 
@@ -343,6 +381,14 @@ class FloatingSubtitleService : Service() {
             setTouchLocked(!touchLocked)
         }
 
+        // 실시간 로그 콘솔 토글: 다른 앱 위에서도 캡처 RMS·STT/번역 상태·에러를 바로 본다.
+        logToggleBtn = makeControlButton("로그") {
+            logVisible = !logVisible
+            savePrefs()
+            applyLogVisibility()
+            LogBus.log(TAG, if (logVisible) "실시간 로그 뷰 ON" else "실시간 로그 뷰 OFF")
+        }
+
         val closeBtn = makeControlButton("✕") {
             stopSelf()
         }
@@ -352,6 +398,18 @@ class FloatingSubtitleService : Service() {
             slimMode = !slimMode
             savePrefs()
             applySlimMode()
+        }
+
+        // 캡처 오류/권한 상태 배지 (예: "권한 필요") — 슬림 모드에서도 항상 보인다.
+        statusBadgeView = TextView(this).apply {
+            text = ""
+            setTextColor(Color.rgb(254, 202, 202))
+            textSize = 10f
+            setTypeface(typeface, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            setPadding(dp(7), dp(2), dp(7), dp(2))
+            background = capsuleDrawable(Color.argb(120, 220, 38, 38), Color.argb(225, 248, 113, 113))
+            visibility = View.GONE
         }
 
         // 무음/대기 상태 표시(자막 내용은 유지, 헤더에만 조용히 표시)
@@ -364,6 +422,7 @@ class FloatingSubtitleService : Service() {
         }
 
         header.addView(title)
+        header.addView(statusBadgeView)
         header.addView(waitingView)
         controls.addView(speedBadgeView)
         controls.addView(speedBtn)
@@ -371,6 +430,7 @@ class FloatingSubtitleService : Service() {
         controls.addView(decBtn)
         controls.addView(incBtn)
         controls.addView(opacityBtn)
+        controls.addView(logToggleBtn)
         controls.addView(lockBtn)
         controls.addView(closeBtn)
         val scroll = HorizontalScrollView(this).apply {
@@ -386,6 +446,7 @@ class FloatingSubtitleService : Service() {
         headerBar = header
         applySpeedButton()
         applySlimMode()
+        applyStatus(pendingStatus)
 
         // === 자막 텍스트 영역 ===
         // 원문: 한 톤 낮춘 보조 색상 + 옅은 그림자, 번역문: 순백 굵게 + 강한 그림자로 계층 구분
@@ -424,6 +485,82 @@ class FloatingSubtitleService : Service() {
         container.addView(translatedTextView)
         container.addView(nextPreviewTextView)
 
+        // === 실시간 로그 콘솔 (헤더의 [로그] 캡슐 토글로 표시/숨김) ===
+        // 반투명 다크 콘솔: 최근 로그 자동 스크롤 + 복사 버튼. 높이는 대략 12~14줄 가시 영역.
+        val logColumn = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(8), dp(5), dp(8), dp(6))
+            background = capsuleDrawable(Color.argb(215, 3, 7, 16), Color.argb(110, 99, 102, 241), radiusDp = 10)
+            visibility = if (logVisible) View.VISIBLE else View.GONE
+        }
+        val logHeaderRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        logCountView = TextView(this).apply {
+            text = "실시간 로그 (0줄)"
+            setTextColor(Color.rgb(165, 180, 252))
+            textSize = 10f
+            setTypeface(typeface, Typeface.BOLD)
+        }
+        val clearLogBtn = TextView(this).apply {
+            text = "지우기"
+            setTextColor(Color.rgb(226, 232, 240))
+            textSize = 10f
+            setTypeface(Typeface.DEFAULT, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            setPadding(dp(8), dp(2), dp(8), dp(2))
+            background = capsuleDrawable(Color.argb(50, 255, 255, 255), Color.argb(80, 165, 180, 252), radiusDp = 8)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { marginStart = dp(6) }
+            setOnClickListener {
+                LogBus.clear()
+                updateLogView(emptyList())
+            }
+        }
+        val copyLogBtn = TextView(this).apply {
+            text = "복사"
+            setTextColor(Color.rgb(224, 242, 254))
+            textSize = 10f
+            setTypeface(Typeface.DEFAULT, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            setPadding(dp(8), dp(2), dp(8), dp(2))
+            background = capsuleDrawable(Color.argb(70, 79, 70, 229), Color.argb(150, 165, 180, 252), radiusDp = 8)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { marginStart = dp(4) }
+            setOnClickListener { copyLogsToClipboard() }
+        }
+        logHeaderRow.addView(logCountView)
+        logHeaderRow.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+        logHeaderRow.addView(clearLogBtn)
+        logHeaderRow.addView(copyLogBtn)
+
+        logTextView = TextView(this).apply {
+            text = "(로그 없음)"
+            setTextColor(Color.rgb(190, 242, 100))
+            textSize = 10.5f
+            typeface = Typeface.MONOSPACE
+            setLineSpacing(0f, 1.05f)
+            setPadding(0, dp(4), 0, 0)
+        }
+        logScroll = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(180)
+            )
+            addView(logTextView)
+        }
+        logColumn.addView(logHeaderRow)
+        logScroll?.let { logColumn.addView(it) }
+        logPanel = logColumn
+        container.addView(logColumn)
+        applyLogVisibility()
+
         // 드래그 이동 터치 리스너
         attachDragListener(container)
 
@@ -459,6 +596,60 @@ class FloatingSubtitleService : Service() {
     private fun applyIdle(waiting: Boolean) {
         idleWaiting = waiting
         waitingView?.visibility = if (waiting && !slimMode) View.VISIBLE else View.GONE
+    }
+
+    /** 캡처 오류/권한 상태 배지 반영. 권한 문제는 빨간색, 그 외 오류는 호박색. */
+    private fun applyStatus(status: String?) {
+        val v = statusBadgeView ?: return
+        if (status.isNullOrBlank()) {
+            v.visibility = View.GONE
+            return
+        }
+        val permission = status.contains("권한")
+        v.text = status
+        v.setTextColor(if (permission) Color.rgb(254, 202, 202) else Color.rgb(253, 230, 138))
+        v.background = if (permission) {
+            capsuleDrawable(Color.argb(120, 220, 38, 38), Color.argb(225, 248, 113, 113))
+        } else {
+            capsuleDrawable(Color.argb(95, 245, 158, 11), Color.argb(205, 251, 191, 36))
+        }
+        v.visibility = View.VISIBLE
+    }
+
+    /** [로그] 캡슐 토글 상태와 콘솔 영역 표시/숨김을 반영한다. */
+    private fun applyLogVisibility() {
+        logPanel?.visibility = if (logVisible) View.VISIBLE else View.GONE
+        logToggleBtn?.let { btn ->
+            btn.text = "로그"
+            if (logVisible) {
+                btn.setTextColor(Color.rgb(224, 242, 254))
+                btn.background = capsuleDrawable(Color.argb(95, 79, 70, 229), Color.argb(215, 165, 180, 252))
+            } else {
+                btn.setTextColor(Color.rgb(226, 232, 240))
+                btn.background = capsuleDrawable(Color.argb(56, 255, 255, 255), Color.argb(90, 165, 180, 252))
+            }
+        }
+        if (logVisible) updateLogView(LogBus.lines.value)
+    }
+
+    /** 로그 버퍼의 마지막 LOG_BUFFER_LINES 줄을 콘솔에 표시하고 맨 아래로 자동 스크롤한다. */
+    private fun updateLogView(lines: List<String>) {
+        val tv = logTextView ?: return
+        val shown = LogBus.tail(lines, LOG_BUFFER_LINES)
+        tv.text = if (shown.isEmpty()) "(로그 없음)" else LogBus.copyText(shown)
+        logCountView?.text = "실시간 로그 · ${lines.size}줄"
+        logScroll?.post { logScroll?.fullScroll(View.FOCUS_DOWN) }
+    }
+
+    /** 로그 전체(최대 200줄)를 클립보드로 복사한다. */
+    private fun copyLogsToClipboard() {
+        try {
+            val lines = LogBus.lines.value
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cm.setPrimaryClip(ClipData.newPlainText("S-Player Logs", LogBus.copyText(lines)))
+            Toast.makeText(this, "로그 전체 복사됨 (${lines.size}줄)", Toast.LENGTH_SHORT).show()
+        } catch (_: Exception) {
+        }
     }
 
     /** 슬림 모드: 컨트롤 헤더(제목·버튼 줄)를 접고 우측 토글 버튼만 남긴다. */
@@ -612,10 +803,17 @@ class FloatingSubtitleService : Service() {
     }
 
     override fun onDestroy() {
+        LogBus.removeListener(logListener)
         isRunning = false
         if (instance === this) instance = null
         pendingCue = null
         waitingView = null
+        statusBadgeView = null
+        logToggleBtn = null
+        logPanel = null
+        logScroll = null
+        logTextView = null
+        logCountView = null
         mainHandler.removeCallbacksAndMessages(null)
         try {
             (windowRootView ?: rootView)?.let { windowManager?.removeView(it) }

@@ -1,9 +1,11 @@
 package com.mdkdw1.splayer
 
+import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.net.Uri
+import android.os.Build
 import android.webkit.WebView
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -17,6 +19,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
@@ -101,50 +104,127 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
     var sourceLangMenuOpen by remember { mutableStateOf(false) }
     var historyPanelOpen by remember { mutableStateOf(false) }
     var bookmarkPanelOpen by remember { mutableStateOf(false) }
-    // 원탭 외부 자막 시작 과정(오버레이 권한 → MediaProjection 승인)이 진행 중인지
-    var pendingExternalLive by remember { mutableStateOf(false) }
+    // 원탭 외부 자막/오디오 캡처 시작 과정(오버레이 → RECORD_AUDIO → 알림 → MediaProjection)이 진행 중인지
+    var pendingCaptureFlow by remember { mutableStateOf<CaptureFlow?>(null) }
+    var notificationsAsked by remember { mutableStateOf(false) }
 
     val lowVolume = captureOn && rawLevel in 0.0001f..0.005f
     val silence = captureOn && rawLevel <= 0.0001f
 
+    val showToast: (String) -> Unit = { msg ->
+        android.widget.Toast.makeText(ctx, msg, android.widget.Toast.LENGTH_SHORT).show()
+    }
+
+    // 권한 게이트: ① 오버레이 → ② RECORD_AUDIO(필수) → ③ 알림(13+, 선택) → ④ MediaProjection.
+    // 런처 콜백들이 다음 단계를 이어 부르므로 먼저 변수로 선언하고 아래에서 연결한다.
+    var continueCaptureGate: (CaptureFlow?, Boolean) -> Unit = { _, _ -> }
+
     val captureLauncher = rememberCapturePermissionLauncher(
         onGranted = { code, data ->
-            if (pendingExternalLive) {
-                pendingExternalLive = false
-                vm.startExternalLive(code, data)
-            } else {
-                vm.startCapture(code, data)
+            val flow = pendingCaptureFlow
+            pendingCaptureFlow = null
+            when (flow) {
+                CaptureFlow.EXTERNAL_LIVE -> vm.startExternalLive(code, data)
+                CaptureFlow.CAPTURE_ONLY -> vm.startCapture(code, data)
+                null -> {
+                    LogBus.log("CAP", "MediaProjection 승인 — 대기 중인 흐름이 없어 캡처만 시작")
+                    vm.startCapture(code, data)
+                }
             }
         },
         onDenied = {
-            pendingExternalLive = false
-            LogBus.log("CAP", "권한 거부됨")
+            pendingCaptureFlow = null
+            LogBus.log("CAP", "MediaProjection(화면·오디오 캡처) 권한 거부됨")
+            showToast("화면·오디오 캡처 권한이 필요합니다")
         }
     )
 
+    // ② RECORD_AUDIO 런타임 권한 요청 결과. 거부하면 로그·토스트·플로팅 상태 배지로 안내하고 중단.
+    val recordAudioLauncher = rememberRecordAudioPermissionLauncher { granted ->
+        if (granted) {
+            LogBus.log("CAP", "RECORD_AUDIO 권한 허용됨 → 다음 단계 진행")
+            continueCaptureGate(null, false)
+        } else {
+            pendingCaptureFlow = null
+            val msg = CaptureGate.deniedMessage(CaptureGateStep.BLOCKED_NO_RECORD_AUDIO)
+                ?: "RECORD_AUDIO 권한이 거부됨"
+            LogBus.log("CAP", msg)
+            FloatingSubtitleService.setStatus("권한 필요")
+            showToast("마이크(RECORD_AUDIO) 권한을 허용해야 시스템 소리를 캡처할 수 있습니다")
+        }
+    }
+
+    // ③ Android 13+ 알림 권한. 거부돼도 캡처는 계속 진행한다.
+    val notificationLauncher = rememberNotificationPermissionLauncher { granted ->
+        if (!granted) {
+            LogBus.log("CAP", "알림(POST_NOTIFICATIONS) 권한 미허용 — 알림 없이 오디오 캡처를 계속합니다")
+        }
+        continueCaptureGate(null, true)
+    }
+
     val overlayLauncher = rememberOverlayPermissionLauncher { granted ->
         if (granted) {
-            if (pendingExternalLive) {
-                // 오버레이 권한을 얻은 뒤 바로 MediaProjection 승인으로 이어진다.
-                captureLauncher.launch(buildCaptureIntent(ctx))
+            if (pendingCaptureFlow != null) {
+                // 오버레이 권한을 얻은 뒤 RECORD_AUDIO → MediaProjection 승인으로 이어진다.
+                continueCaptureGate(null, false)
             } else {
                 FloatingSubtitleService.start(ctx)
             }
         } else {
-            pendingExternalLive = false
-            LogBus.log("UI", "오버레이 권한 거부됨")
+            val flow = pendingCaptureFlow
+            pendingCaptureFlow = null
+            if (flow != null) {
+                val msg = CaptureGate.deniedMessage(CaptureGateStep.WAIT_OVERLAY) ?: "오버레이 권한이 거부됨"
+                LogBus.log("CAP", msg)
+                showToast("다른 앱 위에 표시(오버레이) 권한이 필요합니다")
+            } else {
+                LogBus.log("UI", "오버레이 권한 거부됨")
+            }
         }
     }
 
-    // 원탭 외부 브라우저/앱 실시간 자막: 오버레이 권한 → 오디오 캡처 → 플로팅 자막창
-    val beginExternalLive: () -> Unit = {
-        if (!OverlayPermissionHelper.canDrawOverlays(ctx)) {
-            pendingExternalLive = true
-            overlayLauncher.launch(OverlayPermissionHelper.buildSettingsIntent(ctx))
-        } else {
-            pendingExternalLive = true
-            captureLauncher.launch(buildCaptureIntent(ctx))
+    continueCaptureGate = gate@{ flowArg, notificationsAlreadyAsked ->
+        val flow = flowArg ?: pendingCaptureFlow ?: return@gate
+        val snapshot = currentPermissionSnapshot(ctx)
+        val step = CaptureGate.nextStep(
+            snapshot = snapshot,
+            sdkInt = Build.VERSION.SDK_INT,
+            notificationsAsked = notificationsAlreadyAsked || notificationsAsked
+        )
+        LogBus.log("CAP", "권한 게이트 ${CaptureGate.flowSummary(flow)} → $step")
+        when (step) {
+            CaptureGateStep.WAIT_OVERLAY ->
+                overlayLauncher.launch(OverlayPermissionHelper.buildSettingsIntent(ctx))
+            CaptureGateStep.WAIT_RECORD_AUDIO ->
+                recordAudioLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            CaptureGateStep.WAIT_NOTIFICATIONS -> {
+                notificationsAsked = true
+                notificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+            CaptureGateStep.LAUNCH_PROJECTION ->
+                captureLauncher.launch(buildCaptureIntent(ctx))
+            CaptureGateStep.BLOCKED_NO_RECORD_AUDIO -> {
+                pendingCaptureFlow = null
+                val msg = CaptureGate.deniedMessage(step) ?: "RECORD_AUDIO 권한이 거부됨"
+                LogBus.log("CAP", msg)
+                FloatingSubtitleService.setStatus("권한 필요")
+                showToast("마이크(RECORD_AUDIO) 권한을 허용해야 시스템 소리를 캡처할 수 있습니다")
+            }
         }
+    }
+
+    // 원탭 외부 브라우저/앱 실시간 자막: 오버레이 권한 → RECORD_AUDIO → MediaProjection → 플로팅 자막창
+    val beginExternalLive: () -> Unit = {
+        pendingCaptureFlow = CaptureFlow.EXTERNAL_LIVE
+        notificationsAsked = false
+        continueCaptureGate(CaptureFlow.EXTERNAL_LIVE, false)
+    }
+
+    // 상단 메뉴의 오디오 캡처 시작(플로팅 창 없이 캡처만): 같은 권한 게이트를 거친다.
+    val beginAudioCapture: () -> Unit = {
+        pendingCaptureFlow = CaptureFlow.CAPTURE_ONLY
+        notificationsAsked = false
+        continueCaptureGate(CaptureFlow.CAPTURE_ONLY, false)
     }
 
     // SAF 폴더 선택
@@ -201,6 +281,15 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                 }
             },
             actions = {
+                // 실시간 로그 패널 바로 열기/닫기 (더보기 메뉴에도 있음)
+                IconButton(onClick = { logPanelOpen = !logPanelOpen }) {
+                    Icon(
+                        Icons.Default.BugReport,
+                        contentDescription = if (logPanelOpen) "로그 닫기" else "로그 보기",
+                        tint = if (logPanelOpen) SPalette.Sky else SPalette.TextSecondary
+                    )
+                }
+
                 // 파일 STT
                 IconButton(onClick = {
                     filePicker.launch(arrayOf("audio/*", "video/*"))
@@ -253,7 +342,7 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                             )
                         }
                         DropdownMenuItem(
-                            text = { Text("로그") },
+                            text = { Text(if (logPanelOpen) "로그 닫기" else "로그 보기") },
                             onClick = { logPanelOpen = !logPanelOpen; moreMenuOpen = false }
                         )
                         DropdownMenuItem(
@@ -284,7 +373,7 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                             text = { Text(if (captureOn) "캡처 중지" else "캡처 시작") },
                             onClick = {
                                 if (captureOn) vm.stopCapture()
-                                else captureLauncher.launch(buildCaptureIntent(ctx))
+                                else beginAudioCapture()
                                 moreMenuOpen = false
                             }
                         )
@@ -296,6 +385,7 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                                 } else if (OverlayPermissionHelper.canDrawOverlays(ctx)) {
                                     FloatingSubtitleService.start(ctx)
                                 } else {
+                                    pendingCaptureFlow = null
                                     overlayLauncher.launch(OverlayPermissionHelper.buildSettingsIntent(ctx))
                                 }
                                 moreMenuOpen = false
@@ -471,6 +561,13 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                         fontSize = 11.sp,
                         color = SPalette.TextSecondary,
                         modifier = Modifier.weight(1f)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    GhostPillButton(
+                        text = "로그",
+                        onClick = { logPanelOpen = true },
+                        height = 30.dp,
+                        fontSize = 11
                     )
                     Spacer(Modifier.width(6.dp))
                     GhostPillButton(
@@ -1057,33 +1154,56 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
             }
         }
 
-        // 로그 패널
+        // 로그 패널 (상단 앱바 🐞 버튼 · 더보기 → 로그 보기 · 히어로 패널 [로그] 버튼으로 열기)
         if (logPanelOpen) {
+            val logListState = rememberLazyListState()
+            // 새 로그가 찍히면 항상 맨 아래(최신) 로그로 자동 스크롤
+            LaunchedEffect(logs.size) {
+                if (logs.isNotEmpty()) logListState.scrollToItem(logs.lastIndex)
+            }
             Column(
-                modifier = Modifier.fillMaxWidth().height(200.dp).background(Color(0xF20B1126))
+                modifier = Modifier.fillMaxWidth().height(240.dp).background(Color(0xF20B1126))
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("로그 (${logs.size})", color = Color.White, fontSize = 12.sp)
+                    Text("로그 (${logs.size}줄)", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                     Spacer(Modifier.weight(1f))
                     TextButton(onClick = {
                         try {
                             val clipboard = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            val text = logs.joinToString("\n")
+                            val text = LogBus.copyText(logs)
                             clipboard.setPrimaryClip(ClipData.newPlainText("S-Player Logs", text))
-                            android.widget.Toast.makeText(ctx, "로그 복사됨 (${logs.size}줄)", android.widget.Toast.LENGTH_SHORT).show()
+                            android.widget.Toast.makeText(ctx, "로그 전체 복사됨 (${logs.size}줄)", android.widget.Toast.LENGTH_SHORT).show()
                         } catch (e: Exception) {
                             LogBus.log("UI", "복사 실패: ${e.message}")
                         }
-                    }) { Text("📋 복사", fontSize = 12.sp) }
+                    }) { Text("📋 전체 복사", fontSize = 12.sp) }
                     TextButton(onClick = { LogBus.clear() }) { Text("지우기", fontSize = 12.sp) }
                     TextButton(onClick = { logPanelOpen = false }) { Text("닫기", fontSize = 12.sp) }
                 }
-                LazyColumn(modifier = Modifier.fillMaxSize().padding(horizontal = 8.dp)) {
-                    items(logs) { line ->
-                        Text(line, color = Color(0xFFB0FFB0), fontSize = 10.sp, fontFamily = FontFamily.Monospace, modifier = Modifier.padding(vertical = 1.dp))
+                if (logs.isEmpty()) {
+                    Text(
+                        "로그 없음",
+                        color = SPalette.TextTertiary,
+                        fontSize = 11.sp,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                    )
+                } else {
+                    LazyColumn(
+                        state = logListState,
+                        modifier = Modifier.fillMaxSize().padding(horizontal = 8.dp)
+                    ) {
+                        items(logs) { line ->
+                            Text(
+                                line,
+                                color = Color(0xFFB0FFB0),
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace,
+                                modifier = Modifier.padding(vertical = 1.dp)
+                            )
+                        }
                     }
                 }
             }

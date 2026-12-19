@@ -1,11 +1,13 @@
 package com.mdkdw1.splayer
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
 import android.media.AudioFormat
@@ -16,6 +18,7 @@ import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.IBinder
 import androidx.annotation.RequiresApi
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -61,6 +64,10 @@ class AudioCaptureService : Service() {
     private var smoothGain = 1f
     private var lastLevelLogAt = 0L
     private var captureBufSize = 16384
+    // RECORD_AUDIO 권한 없음 경고는 500ms 재시도 루프마다 반복하지 않고 한 번만 남긴다.
+    private var recordPermissionWarned = false
+    // 첫 번째 non-zero 오디오 프레임 수신을 로그로 확인했는지
+    private var firstFrameLogged = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -121,6 +128,17 @@ class AudioCaptureService : Service() {
             .build()
 
     private fun openStartedRecord(projection: MediaProjection): AudioRecord? {
+        // AudioPlaybackCapture 는 RECORD_AUDIO 런타임 권한이 없으면 AudioRecord 생성/초기화에 실패한다.
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            if (!recordPermissionWarned) {
+                recordPermissionWarned = true
+                LogBus.log("CAP", "RECORD_AUDIO 권한 없음 — 오디오 캡처 불가")
+                FloatingSubtitleService.setStatus("권한 필요")
+            }
+            return null
+        }
+        recordPermissionWarned = false
+
         val channelMask = AudioFormat.CHANNEL_IN_STEREO
         val encoding = AudioFormat.ENCODING_PCM_16BIT
 
@@ -133,6 +151,7 @@ class AudioCaptureService : Service() {
             buildCaptureConfig(projection)
         } catch (e: Exception) {
             LogBus.log("CAP", "캡처 설정 실패: ${e.message}")
+            FloatingSubtitleService.setStatus("캡처 설정 오류")
             return null
         }
 
@@ -150,11 +169,15 @@ class AudioCaptureService : Service() {
                 .build()
         } catch (e: Exception) {
             LogBus.log("CAP", "AudioRecord 생성 실패: ${e.message}")
+            FloatingSubtitleService.setStatus(
+                if (e is SecurityException) "권한 필요" else "캡처 생성 오류"
+            )
             return null
         }
 
         if (rec.state != AudioRecord.STATE_INITIALIZED) {
             LogBus.log("CAP", "AudioRecord 초기화 실패")
+            FloatingSubtitleService.setStatus("초기화 실패")
             try { rec.release() } catch (_: Exception) {}
             return null
         }
@@ -163,9 +186,15 @@ class AudioCaptureService : Service() {
             rec.startRecording()
         } catch (e: Exception) {
             LogBus.log("CAP", "startRecording 실패: ${e.message}")
+            FloatingSubtitleService.setStatus(
+                if (e is SecurityException) "권한 필요" else "캡처 시작 실패"
+            )
             try { rec.release() } catch (_: Exception) {}
             return null
         }
+        firstFrameLogged = false
+        FloatingSubtitleService.setStatus(null)
+        LogBus.log("CAP", "AudioRecord 시작 성공 — ${SAMPLE_RATE}Hz stereo, 첫 오디오 프레임 대기")
         return rec
     }
 
@@ -174,6 +203,8 @@ class AudioCaptureService : Service() {
         isRunning = true
         smoothGain = 1f
         lastLevelLogAt = 0L
+        recordPermissionWarned = false
+        firstFrameLogged = false
         LogBus.log("CAP", "캡처 시작 sampleRate=$SAMPLE_RATE stereo, AGC on (미디어/게임/기타 앱 소리)")
 
         captureJob = scope.launch {
@@ -254,6 +285,15 @@ class AudioCaptureService : Service() {
         val rawRms = rms(raw)
         try { onRawLevel?.invoke(rawRms) } catch (_: Throwable) {}
 
+        // 첫 non-zero 프레임이 들어오면 로그에 명확히 남겨 정상 작동 여부를 즉시 알 수 있게 한다.
+        if (!firstFrameLogged && rawRms > 1e-6f) {
+            firstFrameLogged = true
+            LogBus.log(
+                "CAP",
+                "첫 오디오 프레임 수신 — rawRms=%.4f (오디오 캡처 정상 작동 중)".format(rawRms)
+            )
+        }
+
         // AGC 적용
         val amplified = applyAgc(raw, rawRms)
 
@@ -324,6 +364,7 @@ class AudioCaptureService : Service() {
         try { rec?.stop() } catch (_: Exception) {}
         try { rec?.release() } catch (_: Exception) {}
         try { projection?.stop() } catch (_: Exception) {}
+        FloatingSubtitleService.setStatus(null)
     }
 
     override fun onDestroy() {
