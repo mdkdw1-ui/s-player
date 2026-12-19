@@ -31,6 +31,8 @@ fun ExoPlayerBox(
     subtitleOffsetSec: Float = 0f,
     onPlaybackPosition: ((Long) -> Unit)? = null,
     useExternalSubtitle: Boolean = false,
+    /** true 면 스피커 출력만 0(무음)으로 두고 자막만 표시한다. */
+    muted: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -39,7 +41,13 @@ fun ExoPlayerBox(
     val player = remember {
         ExoPlayer.Builder(context).build().apply {
             playWhenReady = true
+            volume = if (muted) 0f else 1f
         }
+    }
+
+    // 무음 자막 모드: 스피커(플레이어) 볼륨만 0으로 만든다. 기기 미디어 볼륨과 무관하게 자막은 스트림 STT 로 생성된다.
+    LaunchedEffect(muted) {
+        player.volume = if (muted) 0f else 1f
     }
 
     // onPlaybackPosition 람다가 매 리컴포지션마다 새로 만들어져도 폴링 루프가 재시작되지 않게 한다.
@@ -96,6 +104,7 @@ fun ExoPlayerBox(
     }
 
     LaunchedEffect(speed) {
+        // 4.0x 까지 피치 유지(pitch=1.0) 배속을 그대로 ExoPlayer 에 전달한다.
         player.playbackParameters = PlaybackParameters(speed.coerceIn(0.25f, 4.0f), 1.0f)
     }
 

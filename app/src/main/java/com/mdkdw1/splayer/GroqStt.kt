@@ -27,6 +27,12 @@ object GroqStt {
     private const val CONCURRENCY = 2
     private const val MAX_ATTEMPTS = 8
 
+    /** 첫 청크 크기: 384KB ≈ 16kHz mono 16bit WAV 12초 분량 → 첫 자막을 몇 초 만에 띄운다. */
+    const val FIRST_CHUNK_MAX_BYTES = 384 * 1024
+
+    /** 후속 청크 크기: 2MB ≈ 65초 분량. */
+    const val STREAM_CHUNK_MAX_BYTES = 2 * 1024 * 1024
+
     data class Segment(val startMs: Long, val endMs: Long, val text: String)
     data class Result(val text: String, val language: String?, val segments: List<Segment>)
 
@@ -43,8 +49,8 @@ object GroqStt {
     suspend fun transcribe(
         wavFile: File,
         language: String = "auto",
-        firstChunkMaxBytes: Int = 2 * 1024 * 1024,   // 첫 청크 최대 2MB (약 1분)
-        chunkMaxBytes: Int = 15 * 1024 * 1024,       // 이후 청크 15MB (약 8분)
+        firstChunkMaxBytes: Int = FIRST_CHUNK_MAX_BYTES,   // 첫 청크 384KB (16kHz WAV 약 12초)
+        chunkMaxBytes: Int = STREAM_CHUNK_MAX_BYTES,       // 이후 청크 2MB (약 65초)
         onChunkComplete: (suspend (segments: List<Segment>, chunkIndex: Int, totalChunks: Int) -> Unit)? = null,
         onLanguageDetected: (String) -> Unit = {},
         onProgress: (Int) -> Unit = {}
@@ -62,9 +68,12 @@ object GroqStt {
             return@withContext null
         }
 
-        // 단일 파일
-        if (wavFile.length() <= MAX_CHUNK_BYTES) {
-            LogBus.log(TAG, "단일 파일 (${wavFile.length() / 1024}KB)")
+        // 첫 청크 안에 통째로 들어오는 짧은 오디오만 단일 파일로 처리한다.
+        // (첫 청크를 작게 잡았으므로 대부분은 첫 청크 우선 처리 + 나머지 병렬 경로로 간다 → 첫 자막 빠름)
+        val firstMax = firstChunkMaxBytes.coerceIn(4096, MAX_CHUNK_BYTES)
+        val restMax = chunkMaxBytes.coerceIn(4096, MAX_CHUNK_BYTES)
+        if (wavFile.length() <= firstMax) {
+            LogBus.log(TAG, "단일 파일 (${wavFile.length() / 1024}KB ≤ ${firstMax / 1024}KB)")
             val result = try {
                 transcribeSingle(wavFile, language, 0L, onProgress)
             } catch (e: NonRetryableHttpException) {
@@ -89,7 +98,7 @@ object GroqStt {
         LogBus.log(TAG, "★★★ Groq 청크 병렬 모드 ★★★")
         LogBus.log(TAG, "   파일: ${wavFile.length() / 1024 / 1024}MB")
 
-        val chunks = splitWav(wavFile, firstChunkMaxBytes, chunkMaxBytes)
+        val chunks = splitWav(wavFile, firstMax, restMax)
         if (chunks.isEmpty()) return@withContext null
 
         val total = chunks.size

@@ -8,6 +8,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
@@ -108,13 +109,21 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     private val _subtitleOffset = MutableStateFlow(0f)
     val subtitleOffset: StateFlow<Float> = _subtitleOffset
 
-    // ===== 외부 브라우저/앱 배속 재생 역배속 보정 (1.0x / 1.25x / 1.5x / 2.0x) =====
+    // ===== 외부 브라우저/앱 배속 재생 역배속 보정 (1.0x ~ 4.0x) =====
     private val _speedCorrection = MutableStateFlow(SpeedCorrection.current)
     val speedCorrection: StateFlow<Float> = _speedCorrection
 
     // ===== 외부 브라우저/앱 원탭 라이브 자막 모드 실행 상태 =====
     private val _externalLiveOn = MutableStateFlow(false)
     val externalLiveOn: StateFlow<Boolean> = _externalLiveOn
+
+    // ===== 무음 자막 모드(스피커 소리 끄고 스트림 원음 기반 자막만 보기) =====
+    private val _silentSubtitleMode = MutableStateFlow(false)
+    val silentSubtitleMode: StateFlow<Boolean> = _silentSubtitleMode
+
+    // ===== WebView 에서 감지된 미디어 스트림 URL (.m3u8 / .mp4 등) =====
+    private val _detectedMediaUrl = MutableStateFlow<String?>(null)
+    val detectedMediaUrl: StateFlow<String?> = _detectedMediaUrl
 
     // ===== 실시간 자막 트랙 (오버레이용) =====
     private val _subtitleTrack = MutableStateFlow<List<SubtitlePipeline.Segment>>(emptyList())
@@ -399,21 +408,25 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun runUrlSttStreaming(url: String) {
-        if (_sttState.value.running) return
-        val model = _whisperModel.value.model
-        if (!model.isCloud && !_whisperModel.value.installed) {
-            LogBus.log("STT", "로컬 모델 미설치")
-            _sttState.update { it.copy(stage = "error", message = "로컬 모델 미설치") }
-            return
-        }
+        // 선택한 로컬 모델이 아직 설치되어 있지 않으면 스트림 자막은 Groq 클라우드로 대체한다.
+        // (감지된 스트림 원탭/무음 자막 모드가 별도 설정 없이 바로 동작하도록)
+        val selected = _whisperModel.value.model
+        val model = if (!selected.isCloud && !_whisperModel.value.installed) {
+            LogBus.log("STT", "로컬 모델(${selected.id}) 미설치 → 스트림 자막은 Groq 클라우드 사용")
+            WhisperModel.GROQ
+        } else selected
 
+        // 새 스트림을 시작하면 이전 스트림 STT 작업은 취소한다(세대 번호로 이전 작업의 finally 가
+        // 새 작업의 상태를 덮어쓰지 않게 보호).
+        streamSttJob?.cancel()
+        val gen = ++streamSttGeneration
         resetSegmentBuffer()
         clearSubtitleTrack()
         _lastStreamInfo.value = null
         _sttState.value = SttState(running = true, stage = "start", percent = 0)
         _streamingStt.value = true
 
-        viewModelScope.launch(Dispatchers.IO) {
+        streamSttJob = viewModelScope.launch(Dispatchers.IO) {
             var srt: java.io.File? = null
             var error: String? = null
             try {
@@ -424,32 +437,40 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                     sourceLang = _sourceLang.value.code,
                     targetLang = "ko",
                     onProgress = { p ->
-                        _sttState.update {
-                            it.copy(stage = p.stage, percent = p.percent, message = p.message, engine = p.engine)
+                        if (gen == streamSttGeneration) {
+                            _sttState.update {
+                                it.copy(stage = p.stage, percent = p.percent, message = p.message, engine = p.engine)
+                            }
+                            LogBus.log("STREAM", "${p.stage} ${p.percent}% ${p.message}")
                         }
-                        LogBus.log("STREAM", "${p.stage} ${p.percent}% ${p.message}")
                     },
                     onSegmentReady = { seg ->
-                        appendSubtitleSegment(seg)
-                        addSegment(seg)  // 기존 STT 결과 리스트에도 추가
+                        if (gen == streamSttGeneration) {
+                            appendSubtitleSegment(seg)
+                            addSegment(seg)  // 기존 STT 결과 리스트에도 추가
+                        }
                     },
                     onPlayableReady = {
-                        // Local 모드 전환 + 첫 자막과 함께 재생 시작
-                        val info = _lastStreamInfo.value
-                        val playUrl = info?.videoUrl
-                        if (playUrl != null) {
-                            _videoUrl.value = playUrl
-                            _mode.value = PlayerMode.LOCAL
-                            LogBus.log("VM", "스트리밍 재생 시작")
-                        } else {
-                            LogBus.log("VM", "재생 URL 없음 (오디오 전용 스트림)")
+                        if (gen == streamSttGeneration) {
+                            // Local 모드 전환 + 첫 자막과 함께 재생 시작
+                            val info = _lastStreamInfo.value
+                            val playUrl = info?.videoUrl
+                            if (playUrl != null) {
+                                _videoUrl.value = playUrl
+                                _mode.value = PlayerMode.LOCAL
+                                LogBus.log("VM", "스트리밍 재생 시작")
+                            } else {
+                                LogBus.log("VM", "재생 URL 없음 (오디오 전용 스트림)")
+                            }
                         }
                     },
                     onStreamInfo = { info ->
                         _lastStreamInfo.value = info
                         LogBus.log("URL", "제목: ${info.title}, ${info.durationSec}초")
                     },
-                    onLanguageDetected = { lang -> _detectedLang.value = lang }
+                    onLanguageDetected = { lang ->
+                        if (gen == streamSttGeneration) _detectedLang.value = lang
+                    }
                 )
             } catch (e: CancellationException) {
                 throw e
@@ -457,17 +478,19 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                 error = e.message ?: e.javaClass.simpleName
                 LogBus.log("STREAM", "예외: $error")
             } finally {
-                flushSegments()
-                val path = srt?.absolutePath
-                _sttState.update {
-                    it.copy(
-                        running = false,
-                        srtPath = path,
-                        stage = if (srt != null) "done" else "error",
-                        message = if (srt == null && !error.isNullOrBlank()) "오류: $error" else it.message
-                    )
+                if (gen == streamSttGeneration) {
+                    flushSegments()
+                    val path = srt?.absolutePath
+                    _sttState.update {
+                        it.copy(
+                            running = false,
+                            srtPath = path,
+                            stage = if (srt != null) "done" else "error",
+                            message = if (srt == null && !error.isNullOrBlank()) "오류: $error" else it.message
+                        )
+                    }
+                    _streamingStt.value = false
                 }
-                _streamingStt.value = false
             }
         }
     }
@@ -504,6 +527,56 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
     fun cycleSpeedCorrection() {
         setSpeedCorrection(SpeedCorrection.next(_speedCorrection.value))
+    }
+
+    // ============ 무음 자막 모드 / 감지된 미디어 스트림 ============
+    /** 무음 자막 모드 토글. 켜면 스피커 출력을 0으로 두고 스트림 원음 STT 로 자막을 만든다. */
+    fun setSilentSubtitleMode(on: Boolean) {
+        _silentSubtitleMode.value = on
+        LogBus.log("VM", "무음 자막 모드 ${if (on) "ON" else "OFF"}")
+        if (on) {
+            val url = _videoUrl.value
+            if (_mode.value == PlayerMode.LOCAL && url.startsWith("http") &&
+                !_streamingStt.value && _subtitleTrack.value.isEmpty()
+            ) {
+                LogBus.log("VM", "무음 자막 모드 → 스트림 자막 자동 시작")
+                runUrlSttStreaming(url)
+            }
+        }
+    }
+
+    fun toggleSilentSubtitleMode() {
+        setSilentSubtitleMode(!_silentSubtitleMode.value)
+    }
+
+    /** WebView/브라우저에서 감지된 미디어 스트림 URL 등록 (미디어가 아니거나 중복이면 무시). */
+    fun onMediaUrlDetected(url: String) {
+        if (!MediaUrlUtils.isMediaStreamUrl(url)) return
+        if (_detectedMediaUrl.value == url) return
+        _detectedMediaUrl.value = url
+        LogBus.log("VM", "미디어 스트림 감지: ${url.take(120)}")
+    }
+
+    fun clearDetectedMediaUrl() {
+        _detectedMediaUrl.value = null
+    }
+
+    /**
+     * 감지된/직접 미디어 URL 을 앱 내 ExoPlayer 로 원탭 재생한다.
+     * silent=true 면 스피커(플레이어) 볼륨을 0으로 두고, 스트림 원음 기반 SubtitlePipeline 자막을 생성한다.
+     * 기기 미디어 볼륨이 0이어도 자막이 정상 생성된다.
+     */
+    fun playMediaInApp(url: String, silent: Boolean = true) {
+        val target = url.trim()
+        if (target.isEmpty()) return
+        _silentSubtitleMode.value = silent
+        _videoUrl.value = target
+        _mode.value = PlayerMode.LOCAL
+        _detectedMediaUrl.value = null
+        LogBus.log("VM", "앱 내 플레이어 재생: ${target.take(100)} (무음=$silent)")
+        if (target.startsWith("http")) {
+            runUrlSttStreaming(target)
+        }
     }
 
     fun runLocalStt(uri: Uri) {
@@ -620,6 +693,10 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         _mode.value = PlayerMode.LOCAL
     }
 
+    @Volatile
+    private var streamSttGeneration: Int = 0
+    private var streamSttJob: Job? = null
+
     fun clearStt() {
         resetSegmentBuffer()
         _sttState.value = SttState()
@@ -728,6 +805,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     fun navigateToInput() {
         var target = _urlInput.value.trim()
         if (target.isEmpty()) return
+        _detectedMediaUrl.value = null
         if (!target.startsWith("http://") && !target.startsWith("https://")) {
             target = if (target.contains(".") && !target.contains(" ")) "https://$target"
             else "https://www.google.com/search?q=" + java.net.URLEncoder.encode(target, "UTF-8")
@@ -741,6 +819,8 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     fun onWebViewUrlChanged(url: String) {
         _currentUrl.value = url
         _urlInput.value = url
+        // 다른 페이지로 이동하면 이전 페이지에서 감지된 미디어 스트림 안내는 지운다.
+        if (_detectedMediaUrl.value != null) _detectedMediaUrl.value = null
     }
 
     fun onAudioChunk(samples: FloatArray) {

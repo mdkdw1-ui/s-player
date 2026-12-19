@@ -68,6 +68,39 @@ class SpeedSubtitleHelperTest {
     }
 
     @Test
+    fun speed4x_lookaheadClampedTo280ms_andPreviewWorks() {
+        // 4x: lookahead = min(280, (4-1)*110=330) = 280ms
+        assertEquals(s1, SpeedSubtitleHelper.findActiveCue(track, 720, 0f, 4f).current) // 720+280=1000
+        assertNull(SpeedSubtitleHelper.findActiveCue(track, 719, 0f, 4f).current)        // 719+280=999
+        // 1x 에서는 아직 s1 전
+        assertNull(SpeedSubtitleHelper.findActiveCue(track, 719, 0f, 1f).current)
+        // 다음 줄 미리보기(>=1.5x)
+        val r = SpeedSubtitleHelper.findActiveCue(track, 1200, 0f, 4f)
+        assertEquals(s1, r.current)
+        assertEquals(s2, r.nextPreview)
+    }
+
+    @Test
+    fun speed4x_bridgingIsCappedTo900ms() {
+        // s2 종료 3500, 다음 s3 시작 5000 → 4x 브리징 = min(900, 350*4=1400) = 900ms
+        // adjusted = position + 280
+        assertEquals(s2, SpeedSubtitleHelper.findActiveCue(track, 4120, 0f, 4f).current) // 4120+280=4400 = 3500+900
+        val afterBridge = SpeedSubtitleHelper.findActiveCue(track, 4121, 0f, 4f)         // 4401 → 브리징 끝
+        assertNull(afterBridge.current)
+        assertEquals(s3, afterBridge.nextPreview) // 4401 → 5000 거리 599 < 1800 미리보기
+        // 내부 구간은 4x 에서도 정상 매칭
+        assertEquals(s2, SpeedSubtitleHelper.findActiveCue(track, 3000, 0f, 4f).current)
+    }
+
+    @Test
+    fun speed4x_playbackParametersKeepPitchAndClampRange() {
+        // SpeedSubtitleHelper 와 ExoPlayerBox 가 0.25x~4.0x 를 피치 유지(pitch=1.0)로 다룰 수 있는지 확인
+        assertEquals(4.0f, SpeedSubtitleHelper.buildPlaybackParameters(4.0f).speed, 0f)
+        assertEquals(1.0f, SpeedSubtitleHelper.buildPlaybackParameters(4.0f).pitch, 0f)
+        assertEquals(4.0f, SpeedSubtitleHelper.buildPlaybackParameters(8.0f).speed, 0f)
+    }
+
+    @Test
     fun upcomingPreviewWithin1800ms() {
         val r = SpeedSubtitleHelper.findActiveCue(track, 500, 0f, 1f)
         assertNull(r.current)

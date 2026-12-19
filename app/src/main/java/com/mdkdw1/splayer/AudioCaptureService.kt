@@ -21,6 +21,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -46,6 +48,8 @@ class AudioCaptureService : Service() {
         private const val MIN_RMS_TO_GAIN = 0.0015f // 이보다 조용하면 증폭 안 함(무음 취급)
         private const val MAX_GAIN = 15f            // 최대 15배
         private const val SMOOTH = 0.3f             // 게인 스무딩 (0=즉시, 1=고정)
+
+        private const val SAMPLE_RATE = 48000
     }
 
     private var mediaProjection: MediaProjection? = null
@@ -56,6 +60,7 @@ class AudioCaptureService : Service() {
     // 스무딩된 게인 상태
     private var smoothGain = 1f
     private var lastLevelLogAt = 0L
+    private var captureBufSize = 16384
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -103,30 +108,41 @@ class AudioCaptureService : Service() {
         return START_NOT_STICKY
     }
 
-    private fun startCapture() {
-        val projection = mediaProjection ?: return
-
-        val sampleRate = 48000
-        val channelMask = AudioFormat.CHANNEL_IN_STEREO
-        val encoding = AudioFormat.ENCODING_PCM_16BIT
-
-        val minBuf = AudioRecord.getMinBufferSize(sampleRate, channelMask, encoding)
-        // 1초 버퍼 대신 짧은 프레임(약 85ms)으로 읽어 실시간 자막 지연을 줄인다.
-        val bufSize = maxOf(minBuf, 4096 * 2 * 2)
-
-        val config = AudioPlaybackCaptureConfiguration.Builder(projection)
+    /**
+     * AudioPlaybackCapture 설정.
+     * Android 는 캡처 가능한 usage 로 USAGE_MEDIA / USAGE_GAME / USAGE_UNKNOWN 만 허용하므로
+     * 일반 브라우저·유튜브·OTT·음악·게임 앱의 소리가 모두 포함되도록 세 가지를 모두 등록한다.
+     */
+    private fun buildCaptureConfig(projection: MediaProjection): AudioPlaybackCaptureConfiguration =
+        AudioPlaybackCaptureConfiguration.Builder(projection)
             .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
             .addMatchingUsage(AudioAttributes.USAGE_GAME)
             .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
             .build()
 
+    private fun openStartedRecord(projection: MediaProjection): AudioRecord? {
+        val channelMask = AudioFormat.CHANNEL_IN_STEREO
+        val encoding = AudioFormat.ENCODING_PCM_16BIT
+
+        val minBuf = AudioRecord.getMinBufferSize(SAMPLE_RATE, channelMask, encoding)
+        // 1초 버퍼 대신 짧은 프레임(약 85ms)으로 읽어 실시간 자막 지연을 줄인다.
+        val bufSize = maxOf(minBuf, 4096 * 2 * 2)
+        captureBufSize = maxOf(bufSize, 16384)
+
+        val config = try {
+            buildCaptureConfig(projection)
+        } catch (e: Exception) {
+            LogBus.log("CAP", "캡처 설정 실패: ${e.message}")
+            return null
+        }
+
         val format = AudioFormat.Builder()
             .setEncoding(encoding)
-            .setSampleRate(sampleRate)
+            .setSampleRate(SAMPLE_RATE)
             .setChannelMask(channelMask)
             .build()
 
-        audioRecord = try {
+        val rec = try {
             AudioRecord.Builder()
                 .setAudioFormat(format)
                 .setBufferSizeInBytes(bufSize)
@@ -134,70 +150,129 @@ class AudioCaptureService : Service() {
                 .build()
         } catch (e: Exception) {
             LogBus.log("CAP", "AudioRecord 생성 실패: ${e.message}")
-            return
+            return null
         }
 
-        if (audioRecord?.state != AudioRecord.STATE_INITIALIZED) {
+        if (rec.state != AudioRecord.STATE_INITIALIZED) {
             LogBus.log("CAP", "AudioRecord 초기화 실패")
-            return
+            try { rec.release() } catch (_: Exception) {}
+            return null
         }
 
         try {
-            audioRecord?.startRecording()
+            rec.startRecording()
         } catch (e: Exception) {
             LogBus.log("CAP", "startRecording 실패: ${e.message}")
-            return
+            try { rec.release() } catch (_: Exception) {}
+            return null
         }
+        return rec
+    }
+
+    private fun startCapture() {
+        val projection = mediaProjection ?: return
         isRunning = true
         smoothGain = 1f
-        LogBus.log("CAP", "캡처 시작 sampleRate=$sampleRate stereo, AGC on")
+        lastLevelLogAt = 0L
+        LogBus.log("CAP", "캡처 시작 sampleRate=$SAMPLE_RATE stereo, AGC on (미디어/게임/기타 앱 소리)")
 
         captureJob = scope.launch {
-            val buf = ByteArray(bufSize)
-            while (isRunning) {
-                val rec = audioRecord ?: break
-                val n = try { rec.read(buf, 0, buf.size) } catch (e: Exception) { -1 }
+            var rec: AudioRecord? = null
+            var consecutiveErrors = 0
+            var buf = ByteArray(16384)
+
+            while (isActive && isRunning) {
+                if (rec == null) {
+                    rec = try { openStartedRecord(projection) } catch (e: Throwable) {
+                        LogBus.log("CAP", "레코더 준비 예외: ${e.message}")
+                        null
+                    }
+                    audioRecord = rec
+                    if (rec == null) {
+                        // 레코더를 못 열어도 포기하지 않고 주기적으로 다시 시도한다(사용자가 중지할 때까지).
+                        delay(500)
+                        continue
+                    }
+                    buf = ByteArray(captureBufSize)
+                    consecutiveErrors = 0
+                }
+
+                val n = try {
+                    rec.read(buf, 0, buf.size)
+                } catch (e: Throwable) {
+                    LogBus.log("CAP", "AudioRecord.read 예외: ${e.message}")
+                    -1
+                }
+
                 if (n < 0) {
-                    LogBus.log("CAP", "AudioRecord.read 오류($n) → 캡처 중지")
-                    break
+                    consecutiveErrors++
+                    if (consecutiveErrors == 1 || consecutiveErrors % 10 == 0) {
+                        LogBus.log("CAP", "AudioRecord.read 오류($n) → 복구 재시도 $consecutiveErrors (캡처 유지)")
+                    }
+                    delay(minOf(2000L, 150L * consecutiveErrors))
+                    if (consecutiveErrors >= 3) {
+                        // 3회 연속 오류면 레코더를 닫고 다음 루프에서 새로 연다.
+                        try { rec.stop() } catch (_: Throwable) {}
+                        try { rec.release() } catch (_: Throwable) {}
+                        rec = null
+                        audioRecord = null
+                    }
+                    continue
                 }
-                if (n == 0) continue
-                val bytes = (n / 4) * 4   // stereo 16bit 프레임 경계 정렬
-                if (bytes <= 0) continue
-
-                val shorts = ByteBuffer.wrap(buf, 0, bytes)
-                    .order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
-                val frames = shorts.remaining() / 2
-                val raw = FloatArray(frames)
-                for (i in 0 until frames) {
-                    val l = shorts.get(i * 2).toFloat() / 32768f
-                    val r = shorts.get(i * 2 + 1).toFloat() / 32768f
-                    raw[i] = (l + r) * 0.5f
-                }
-
-                // 원본 RMS
-                val rawRms = rms(raw)
-                onRawLevel?.invoke(rawRms)
-
-                // AGC 적용
-                val amplified = applyAgc(raw, rawRms)
-
-                // 증폭 후 RMS
-                val ampRms = rms(amplified)
-                onLevel?.invoke(ampRms)
-
-                // 3초마다 로그
-                val now = System.currentTimeMillis()
-                if (now - lastLevelLogAt > 3000) {
-                    lastLevelLogAt = now
-                    LogBus.log(
-                        "CAP",
-                        "rawRms=%.4f gain=%.2fx outRms=%.4f".format(rawRms, smoothGain, ampRms)
-                    )
+                consecutiveErrors = 0
+                if (n == 0) {
+                    delay(5)
+                    continue
                 }
 
-                onSamples?.invoke(amplified, sampleRate)
+                try {
+                    handlePcm(buf, n)
+                } catch (e: Throwable) {
+                    // 한 청크 처리 예외가 캡처 루프를 죽이지 않게 한다.
+                    LogBus.log("CAP", "오디오 처리 예외(무시하고 계속): ${e.message}")
+                }
             }
+        }
+    }
+
+    private fun handlePcm(buf: ByteArray, n: Int) {
+        val bytes = (n / 4) * 4   // stereo 16bit 프레임 경계 정렬
+        if (bytes <= 0) return
+
+        val shorts = ByteBuffer.wrap(buf, 0, bytes)
+            .order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+        val frames = shorts.remaining() / 2
+        if (frames <= 0) return
+        val raw = FloatArray(frames)
+        for (i in 0 until frames) {
+            val l = shorts.get(i * 2).toFloat() / 32768f
+            val r = shorts.get(i * 2 + 1).toFloat() / 32768f
+            raw[i] = (l + r) * 0.5f
+        }
+
+        // 원본 RMS
+        val rawRms = rms(raw)
+        try { onRawLevel?.invoke(rawRms) } catch (_: Throwable) {}
+
+        // AGC 적용
+        val amplified = applyAgc(raw, rawRms)
+
+        // 증폭 후 RMS
+        val ampRms = rms(amplified)
+        try { onLevel?.invoke(ampRms) } catch (_: Throwable) {}
+
+        // 3초마다 로그
+        val now = System.currentTimeMillis()
+        if (now - lastLevelLogAt > 3000) {
+            lastLevelLogAt = now
+            LogBus.log(
+                "CAP",
+                "rawRms=%.4f gain=%.2fx outRms=%.4f".format(rawRms, smoothGain, ampRms)
+            )
+        }
+
+        try { onSamples?.invoke(amplified, SAMPLE_RATE) } catch (e: Throwable) {
+            LogBus.log("CAP", "onSamples 예외(무시하고 계속): ${e.message}")
         }
     }
 

@@ -9,20 +9,24 @@ import kotlin.math.sqrt
 /**
  * 실시간 스트리밍 WSOLA(Waveform Similarity Overlap-Add) 타임 스트레처.
  *
- * 외부 브라우저/앱(크롬, 유튜브, OTT 등)이 1.25x / 1.5x / 2.0x 로 영상을 빠르게 재생할 때
+ * 외부 브라우저/앱(크롬, 유튜브, OTT 등)이 1.25x ~ 4.0x 로 영상을 빠르게 재생할 때
  * AudioPlaybackCapture 로 들어오는 모노 PCM(FloatArray)을 전체 녹음을 기다리지 않고
  * 수십 ms 청크 단위로 즉시 늘려, **피치(음높이)는 유지한 채 말 속도만 1.0x 로** 되돌린다.
  *
  * 동작
  * - `speed <= 1.02f` : 바이패스. 입력 배열을 그대로 반환(버퍼링/복사 없음).
  * - `speed > 1.02f`  : 출력 길이 = 입력 길이 x speed (1.0x 타임라인).
- *   예) 2.0x 에서 입력 100ms → 출력 약 200ms.
+ *   예) 2.0x 에서 입력 100ms → 출력 약 200ms, 4.0x 에서는 약 400ms.
  *
  * 구현 개요
  * - 30ms Hann 윈도우, 50% 겹침(synthesis hop = window/2) → COLA 조건으로 진폭 보존.
  * - analysis hop = synthesis hop / speed (배속이 클수록 입력을 덜 소비 → 출력이 길어짐).
  * - 매 프레임 직전 프레임의 자연 연속 구간(natural continuation)과 가장 닮은 위치를
  *   +/-10ms 범위에서 정규화 상호상관으로 찾아(WSOLA) 위상이 끊기지 않게 이어 붙인다.
+ * - 고배속(2.5x ~ 4.0x): analysis hop 이 synthesis hop 의 1/4 까지 줄어도
+ *   분석/합성 hop 이 최소 1 샘플 이상이 되도록 보장하고, 후보 탐색 범위를
+ *   hop 이하로 제한해 고배속에서도 위상 추적이 안정적으로 유지된다.
+ *   (v0.8.2 이전에는 MAX_SPEED=2.0f 로 조용히 클램프되어 3x/4x 선택 시 2x 만 적용되었다.)
  * - 입력 버퍼는 프레임 처리 후 즉시 소비한 만큼 잘라내어 메모리가 무한히 커지지 않는다.
  * - 상태를 외부 스레드와 공유하지 않도록 모든 공개 메서드를 동기화한다.
  *
@@ -34,7 +38,7 @@ class TimeStretcher {
         /** 이 속도 이하는 변환하지 않고 바이패스한다. */
         const val BYPASS_THRESHOLD = 1.02f
         const val MIN_SPEED = 1.0f
-        const val MAX_SPEED = 2.0f
+        const val MAX_SPEED = 4.0f
 
         /** WSOLA 윈도우 길이(ms). 50% 겹침. */
         private const val WINDOW_MS = 30
@@ -168,7 +172,8 @@ class TimeStretcher {
     }
 
     private fun processFrames() {
-        val ha = hop.toDouble() / speed.toDouble()
+        // 고배속에서 analysis hop 이 1 샘플 미만으로 떨어지지 않게 보장(무한 루프/제자리 프레임 방지).
+        val ha = (hop.toDouble() / speed.toDouble()).coerceAtLeast(1.0)
         while (true) {
             val chosen: Long
             if (frameIndex == 0) {
@@ -272,6 +277,7 @@ class TimeStretcher {
     private fun compactInput() {
         val nextCenter = idealPos.roundToInt().toLong()
         val nextNatural = prevFrameStart + hop
+        // 다음 프레임의 후보 하한(nextCenter - searchRadius)과 자연 연속 구간을 모두 보존한다.
         val keepFrom = maxOf(inBasePos, minOf(nextCenter - searchRadius, nextNatural))
         val drop = (keepFrom - inBasePos).toInt()
         if (drop > 0 && drop <= inLen) {

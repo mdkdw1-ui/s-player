@@ -1,0 +1,67 @@
+package com.mdkdw1.splayer
+
+/**
+ * LiveSttEngine 의 고배속 / 큐 지연 제한 / 오류 재시도 정책 (순수 Kotlin, JVM 단위 테스트 가능).
+ */
+object LiveSttPolicy {
+
+    /** 발화 큐 용량. 가득 차면 가장 오래된 발화를 버린다(drop-oldest). */
+    const val QUEUE_CAPACITY = 16
+
+    /** 큐에서 이보다 오래 기다린 발화는 영상과 너무 벌어지므로 건너뛴다(다만 가장 최신 발화는 처리). */
+    const val MAX_QUEUE_AGE_MS = 12_000L
+
+    /** 문장 최소 길이(1.0x 타임라인 ms). */
+    const val MIN_CHUNK_MS = 900L
+
+    /** 1.0x 기준 최대 청크 길이. */
+    const val BASE_MAX_CHUNK_MS = 5500L
+
+    /** 고배속에서도 1.0x 환산 청크가 이보다 길어지지 않게 하는 상한. */
+    const val HARD_MAX_CHUNK_MS = 9000L
+
+    /** Groq 일시 오류(429/5xx/네트워크) 시 최대 시도 횟수. */
+    const val MAX_GROQ_ATTEMPTS = 3
+
+    const val MAX_RETRY_WAIT_MS = 8_000L
+    const val MAX_RETRY_AFTER_MS = 15_000L
+
+    /**
+     * 배속에 따른 최대 청크 길이 (1.0x 타임라인 기준 ms).
+     *
+     * - 1.0x  → 5.5초
+     * - 1.25x → 6.9초, 1.5x → 8.25초
+     * - 2.0x 이상 → 9초 상한 (4.0x 에서는 실제 영상 시간 약 2.25초)
+     *
+     * 고배속일수록 1.0x 로 되돌린 오디오가 빠르게 쏟아지므로, 청크가 무한정 길어져
+     * 첫 자막/다음 자막이 늦어지지 않도록 상한을 둔다.
+     */
+    fun maxChunkMs(speed: Float): Long {
+        val s = if (speed.isNaN()) 1f else speed.coerceIn(1f, 4f)
+        return (BASE_MAX_CHUNK_MS * s).toLong().coerceIn(BASE_MAX_CHUNK_MS, HARD_MAX_CHUNK_MS)
+    }
+
+    /** 429(rate limit), 408(타임아웃), 5xx 는 일시 오류로 보고 재시도한다. */
+    fun isRetryableHttp(code: Int): Boolean = code == 408 || code == 429 || code in 500..599
+
+    /**
+     * 재시도 대기(ms). [attempt] 는 0부터(첫 실패 직후).
+     * Retry-After(초) 헤더가 있으면 그 값을 우선하되 최대 [MAX_RETRY_AFTER_MS].
+     */
+    fun retryDelayMs(attempt: Int, retryAfterSec: Long? = null): Long {
+        if (retryAfterSec != null && retryAfterSec > 0) {
+            return (retryAfterSec * 1000L).coerceIn(500L, MAX_RETRY_AFTER_MS)
+        }
+        val exp = 1000L shl attempt.coerceIn(0, 4)   // 1s, 2s, 4s, 8s ...
+        return exp.coerceIn(500L, MAX_RETRY_WAIT_MS)
+    }
+
+    fun parseRetryAfterSeconds(header: String?): Long? {
+        val t = header?.trim() ?: return null
+        if (t.isEmpty()) return null
+        return t.toLongOrNull()?.takeIf { it > 0 }
+    }
+
+    fun shouldDropStale(enqueuedAtMs: Long, nowMs: Long, maxAgeMs: Long = MAX_QUEUE_AGE_MS): Boolean =
+        nowMs - enqueuedAtMs > maxAgeMs
+}

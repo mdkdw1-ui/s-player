@@ -18,6 +18,12 @@ object SubtitlePipeline {
 
     private const val TAG = "SubtitlePipeline"
 
+    /** 첫 청크 크기: 384KB ≈ 16kHz mono 16bit WAV 12초 → 시작 직후 몇 초 안에 첫 자막 표시. */
+    const val FIRST_CHUNK_MAX_BYTES = GroqStt.FIRST_CHUNK_MAX_BYTES
+
+    /** 후속 청크 크기: 2MB ≈ 65초. */
+    const val STREAM_CHUNK_MAX_BYTES = GroqStt.STREAM_CHUNK_MAX_BYTES
+
     data class Segment(
         val startMs: Long,
         val endMs: Long,
@@ -85,7 +91,12 @@ object SubtitlePipeline {
         }
 
         onProgress(Progress("extract", 0, "영상 정보 추출 중..."))
-        val info = StreamExtractor.extract(url).getOrNull()
+        // 직접 미디어 URL(.m3u8/.mp4 등) 이면 NewPipe 추출 없이 그대로 사용한다.
+        val info = if (MediaUrlUtils.isMediaStreamUrl(url)) {
+            MediaUrlUtils.directStreamResult(url)
+        } else {
+            StreamExtractor.extract(url).getOrNull()
+        }
         if (info == null) { onProgress(Progress("error", 0, "스트림 추출 실패")); return@withContext null }
         onStreamInfo(info)
         onProgress(Progress("extract", 100, "${info.title} (${info.durationSec}s)"))
@@ -95,7 +106,7 @@ object SubtitlePipeline {
         val ext = guessExt(info.audioMimeType ?: info.videoMimeType)
 
         onProgress(Progress("download", 0, "다운로드 시작..."))
-        val audioFile = StreamDownloader.download(context, audioUrl, "url_input", ext) { p ->
+        val audioFile = downloadMedia(context, audioUrl, ext, "url_input") { p ->
             onProgress(Progress("download", (p * 100).toInt(), "다운로드 ${(p * 100).toInt()}%"))
         }
         if (audioFile == null) { onProgress(Progress("error", 0, "다운로드 실패")); return@withContext null }
@@ -291,6 +302,21 @@ object SubtitlePipeline {
     }
 
     // ================== 유틸 ==================
+    /** HLS(.m3u8) 는 세그먼트를 합쳐 받고, 그 외 직접 URL/일반 오디오는 일반 다운로드. */
+    private suspend fun downloadMedia(
+        context: Context,
+        url: String,
+        ext: String,
+        tag: String,
+        onProgress: (Float) -> Unit
+    ): File? {
+        return if (MediaUrlUtils.isHlsUrl(url)) {
+            HlsDownloader.download(context, url, tag, onProgress)
+        } else {
+            StreamDownloader.download(context, url, tag, ext, onProgress)
+        }
+    }
+
     private fun guessExt(mime: String?): String = when {
         mime == null -> "m4a"
         mime.contains("mp4") || mime.contains("m4a") || mime.contains("aac") -> "m4a"
@@ -378,7 +404,12 @@ object SubtitlePipeline {
 
         // 스트림 추출
         onProgress(Progress("extract", 0, "영상 정보 추출 중..."))
-        val info = StreamExtractor.extract(url).getOrNull()
+        // 직접 미디어 URL(.m3u8/.mp4 등) 이면 NewPipe 추출 없이 그대로 사용한다.
+        val info = if (MediaUrlUtils.isMediaStreamUrl(url)) {
+            MediaUrlUtils.directStreamResult(url)
+        } else {
+            StreamExtractor.extract(url).getOrNull()
+        }
         if (info == null) {
             onProgress(Progress("error", 0, "스트림 추출 실패"))
             return@withContext null
@@ -395,7 +426,7 @@ object SubtitlePipeline {
 
         // 다운로드
         onProgress(Progress("download", 0, "다운로드 시작..."))
-        val audioFile = StreamDownloader.download(context, audioUrl, "url_input", ext) { p ->
+        val audioFile = downloadMedia(context, audioUrl, ext, "url_input") { p ->
             onProgress(Progress("download", (p * 100).toInt(), "다운로드 ${(p * 100).toInt()}%"))
         }
         if (audioFile == null) {
@@ -441,8 +472,8 @@ object SubtitlePipeline {
         GroqStt.transcribe(
             wavFile = wavFile,
             language = sourceLang,
-            firstChunkMaxBytes = 2 * 1024 * 1024,     // 첫 청크 ~1분
-            chunkMaxBytes = 15 * 1024 * 1024,          // 이후 ~8분
+            firstChunkMaxBytes = FIRST_CHUNK_MAX_BYTES,   // 첫 청크 ≈ 12초 (첫 자막 빠름)
+            chunkMaxBytes = STREAM_CHUNK_MAX_BYTES,       // 이후 청크 ≈ 65초
             onLanguageDetected = langHandler,
             onChunkComplete = { segments, chunkIdx, total ->
                 LogBus.log(TAG, "▶ 청크 ${chunkIdx + 1}/$total 세그먼트 ${segments.size}개 도착")
@@ -549,8 +580,8 @@ object SubtitlePipeline {
         GroqStt.transcribe(
             wavFile = wavFile,
             language = sourceLang,
-            firstChunkMaxBytes = 2 * 1024 * 1024,
-            chunkMaxBytes = 15 * 1024 * 1024,
+            firstChunkMaxBytes = FIRST_CHUNK_MAX_BYTES,
+            chunkMaxBytes = STREAM_CHUNK_MAX_BYTES,
             onLanguageDetected = langHandler,
             onChunkComplete = { segments, chunkIdx, total ->
                 LogBus.log(TAG, "▶ 로컬 청크 ${chunkIdx + 1}/$total (${segments.size}개)")

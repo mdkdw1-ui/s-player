@@ -77,6 +77,8 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
     val streamingStt by vm.streamingStt.collectAsState()
     val speedCorrection by vm.speedCorrection.collectAsState()
     val externalLiveOn by vm.externalLiveOn.collectAsState()
+    val silentSubtitleMode by vm.silentSubtitleMode.collectAsState()
+    val detectedMediaUrl by vm.detectedMediaUrl.collectAsState()
 
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var langMenuOpen by remember { mutableStateOf(false) }
@@ -480,6 +482,49 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
             }
         }
 
+        // ===== WebView 에서 감지된 미디어 스트림(.m3u8 / .mp4) → 앱 내 플레이어(무음 자막 포함) 원탭 전환 =====
+        if (mode == PlayerMode.WEBVIEW && detectedMediaUrl != null) {
+            val mediaUrl = detectedMediaUrl!!
+            Card(
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.tertiaryContainer
+                ),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)
+            ) {
+                Column(modifier = Modifier.padding(10.dp)) {
+                    Text(
+                        "🎬 미디어 스트림 감지 — 앱 플레이어로 바로 보기",
+                        fontWeight = FontWeight.Bold,
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    Text(
+                        mediaUrl,
+                        fontSize = 10.sp,
+                        maxLines = 1,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Button(
+                            onClick = { vm.playMediaInApp(mediaUrl, silent = true) },
+                            modifier = Modifier.height(36.dp)
+                        ) {
+                            Text("🔇 무음 자막으로 보기", fontSize = 11.sp)
+                        }
+                        OutlinedButton(
+                            onClick = { vm.playMediaInApp(mediaUrl, silent = false) },
+                            modifier = Modifier.height(36.dp)
+                        ) {
+                            Text("▶ 앱 플레이어로 보기", fontSize = 11.sp)
+                        }
+                    }
+                }
+            }
+        }
+
         // 웹에서 영상 발견됐지만 재생 안 됨 안내
         if (mode == PlayerMode.WEBVIEW && videoFound && !sttState.running) {
             Card(
@@ -606,6 +651,31 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                                 )
                             }
                         }
+                    }
+
+                    // 무음 자막 모드: 스피커 소리(플레이어 볼륨)만 끄고 스트림 원음 STT 자막 표시
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        FilterChip(
+                            selected = silentSubtitleMode,
+                            onClick = { vm.toggleSilentSubtitleMode() },
+                            label = {
+                                Text(
+                                    if (silentSubtitleMode) "🔇 무음 자막 모드 ON" else "🔇 무음 자막 모드",
+                                    fontSize = 10.sp
+                                )
+                            },
+                            modifier = Modifier.height(30.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            if (silentSubtitleMode) "스피커 소리 끄고 자막만 표시 (볼륨 0 OK)"
+                            else "볼륨 0에서도 스트림 자막 보기",
+                            fontSize = 9.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
                 }
             }
@@ -760,6 +830,7 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                         subtitleOffsetSec = subtitleOffset,
                         onPlaybackPosition = { vm.updatePlaybackPosition(it) },
                         useExternalSubtitle = streamingStt || subtitleTrack.isNotEmpty(),
+                        muted = silentSubtitleMode,
                         modifier = Modifier.fillMaxSize()
                     )
                     PlayerMode.WEBVIEW -> WebViewBox(
@@ -778,8 +849,24 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                         },
                         onLog = { vm.onJsLog(it) },
                         onWebViewReady = { webViewRef = it },
+                        onMediaUrl = { vm.onMediaUrlDetected(it) },
                         modifier = Modifier.fillMaxSize()
                     )
+                }
+                if (mode == PlayerMode.LOCAL && silentSubtitleMode) {
+                    Box(
+                        modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                        contentAlignment = Alignment.TopCenter
+                    ) {
+                        Text(
+                            "🔇 무음 자막 모드 · 소리 꺼짐 (기기 볼륨 0 OK)",
+                            color = Color.White,
+                            fontSize = 11.sp,
+                            modifier = Modifier
+                                .background(Color(0xAA000000), RoundedCornerShape(6.dp))
+                                .padding(horizontal = 8.dp, vertical = 3.dp)
+                        )
+                    }
                 }
                 SubtitleOverlay(cue = subtitle)
 

@@ -11,7 +11,7 @@ import kotlin.math.PI
 import kotlin.math.sin
 
 /**
- * 배속 보정 프리셋(1.0x → 1.25x → 1.5x → 2.0x) 및
+ * 배속 보정 프리셋(1.0x → 1.25x → 1.5x → 2.0x → 2.5x → 3.0x → 4.0x) 및
  * 전역 상태(SpeedCorrection.current) ↔ TimeStretcher 연동 단위 테스트.
  */
 class SpeedCorrectionTest {
@@ -27,11 +27,24 @@ class SpeedCorrectionTest {
     }
 
     @Test
+    fun presets_coverThrough4x() {
+        assertEquals(
+            listOf(1.0f, 1.25f, 1.5f, 2.0f, 2.5f, 3.0f, 4.0f),
+            SpeedCorrection.PRESETS
+        )
+        assertEquals(4.0f, SpeedCorrection.PRESETS.last(), 0f)
+        assertEquals(4.0f, SpeedCorrection.MAX_PRESET, 0f)
+    }
+
+    @Test
     fun next_cyclesThroughPresets() {
         assertEquals(1.25f, SpeedCorrection.next(1.0f), 0f)
         assertEquals(1.5f, SpeedCorrection.next(1.25f), 0f)
         assertEquals(2.0f, SpeedCorrection.next(1.5f), 0f)
-        assertEquals(1.0f, SpeedCorrection.next(2.0f), 0f)
+        assertEquals(2.5f, SpeedCorrection.next(2.0f), 0f)
+        assertEquals(3.0f, SpeedCorrection.next(2.5f), 0f)
+        assertEquals(4.0f, SpeedCorrection.next(3.0f), 0f)
+        assertEquals(1.0f, SpeedCorrection.next(4.0f), 0f)
     }
 
     @Test
@@ -40,7 +53,12 @@ class SpeedCorrectionTest {
         assertEquals(1.0f, SpeedCorrection.normalize(1.1f), 0f)
         assertEquals(1.25f, SpeedCorrection.normalize(1.2f), 0f)
         assertEquals(1.5f, SpeedCorrection.normalize(1.55f), 0f)
-        assertEquals(2.0f, SpeedCorrection.normalize(3.0f), 0f)
+        assertEquals(2.0f, SpeedCorrection.normalize(1.9f), 0f)
+        assertEquals(2.5f, SpeedCorrection.normalize(2.3f), 0f)
+        assertEquals(3.0f, SpeedCorrection.normalize(3.0f), 0f)
+        assertEquals(3.0f, SpeedCorrection.normalize(2.9f), 0f)
+        assertEquals(4.0f, SpeedCorrection.normalize(3.8f), 0f)
+        assertEquals(4.0f, SpeedCorrection.normalize(10f), 0f)
         assertEquals(1.0f, SpeedCorrection.normalize(Float.NaN), 0f)
     }
 
@@ -50,16 +68,25 @@ class SpeedCorrectionTest {
         assertEquals("1.25x", SpeedCorrection.label(1.25f))
         assertEquals("1.5x", SpeedCorrection.label(1.5f))
         assertEquals("2.0x", SpeedCorrection.label(2.0f))
+        assertEquals("2.5x", SpeedCorrection.label(2.5f))
+        assertEquals("3.0x", SpeedCorrection.label(3.0f))
+        assertEquals("4.0x", SpeedCorrection.label(4.0f))
 
         assertEquals("1.0x", SpeedCorrection.buttonLabel(1.0f))
         assertEquals("1.25x 보정", SpeedCorrection.buttonLabel(1.25f))
         assertEquals("1.5x 보정", SpeedCorrection.buttonLabel(1.5f))
         assertEquals("2.0x 보정", SpeedCorrection.buttonLabel(2.0f))
+        assertEquals("2.5x 보정", SpeedCorrection.buttonLabel(2.5f))
+        assertEquals("3.0x 보정", SpeedCorrection.buttonLabel(3.0f))
+        assertEquals("4.0x 보정", SpeedCorrection.buttonLabel(4.0f))
 
         assertFalse(SpeedCorrection.isActive(1.0f))
         assertTrue(SpeedCorrection.isActive(1.25f))
         assertTrue(SpeedCorrection.isActive(1.5f))
         assertTrue(SpeedCorrection.isActive(2.0f))
+        assertTrue(SpeedCorrection.isActive(2.5f))
+        assertTrue(SpeedCorrection.isActive(3.0f))
+        assertTrue(SpeedCorrection.isActive(4.0f))
     }
 
     @Test
@@ -69,6 +96,10 @@ class SpeedCorrectionTest {
         assertEquals(1.5f, SpeedCorrection.current, 0f)
         assertEquals(2.0f, SpeedCorrection.cycle(), 0f)
         assertEquals(2.0f, SpeedCorrection.current, 0f)
+        assertEquals(2.5f, SpeedCorrection.cycle(), 0f)
+        assertEquals(3.0f, SpeedCorrection.cycle(), 0f)
+        assertEquals(4.0f, SpeedCorrection.cycle(), 0f)
+        assertEquals(4.0f, SpeedCorrection.current, 0f)
         assertEquals(1.0f, SpeedCorrection.cycle(), 0f)
         assertEquals(1.0f, SpeedCorrection.current, 0f)
     }
@@ -82,7 +113,9 @@ class SpeedCorrectionTest {
             SpeedCorrection.update(1.5f)   // 변경 → 통지
             SpeedCorrection.update(1.5f)   // 동일 → 통지 없음
             SpeedCorrection.cycle()        // 1.5 → 2.0 통지
-            assertEquals(listOf(1.5f, 2.0f), received)
+            SpeedCorrection.update(4.0f)   // 2.0 → 4.0 통지
+            SpeedCorrection.update(4.0f)   // 동일 → 통지 없음
+            assertEquals(listOf(1.5f, 2.0f, 4.0f), received)
         } finally {
             SpeedCorrection.removeListener(listener)
         }
@@ -109,6 +142,22 @@ class SpeedCorrectionTest {
         }
         produced += ts.flush().size
         assertTrue("2.0x 보정 출력=$produced (1.8초 이상 기대)", produced > rate * 1.8)
+
+        // 4.0x: v0.8.2 의 MAX_SPEED=2.0f 클램프에 걸리지 않고 실제로 약 4배 길이로 늘어나야 한다.
+        SpeedCorrection.update(4.0f)
+        ts.setSpeed(SpeedCorrection.current)
+        assertEquals(4.0f, ts.currentSpeed, 0f)
+        assertFalse(ts.isBypass)
+
+        var produced4x = 0
+        pos = 0
+        while (pos < input.size) {
+            val end = minOf(input.size, pos + 320)
+            produced4x += ts.process(input.copyOfRange(pos, end), rate).size
+            pos = end
+        }
+        produced4x += ts.flush().size
+        assertTrue("4.0x 보정 출력=$produced4x (3.6초 이상 기대)", produced4x > rate * 3.6)
 
         // 다시 1.0x 로 바꾸면 즉시 바이패스(0 오버헤드)
         SpeedCorrection.update(1.0f)

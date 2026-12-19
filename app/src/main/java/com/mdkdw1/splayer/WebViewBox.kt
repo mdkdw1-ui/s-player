@@ -33,7 +33,8 @@ class JsBridge(
     private val onAudioChunk: (FloatArray) -> Unit,
     private val onVideoFound: (Boolean) -> Unit,
     private val onUrlChanged: (String) -> Unit,
-    private val onLog: (String) -> Unit
+    private val onLog: (String) -> Unit,
+    private val onMediaUrl: (String) -> Unit = {}
 ) {
     @JavascriptInterface fun onCaption(text: String) {
         try { if (text.isNotBlank()) onCaption(text) } catch (_: Throwable) {}
@@ -53,6 +54,7 @@ class JsBridge(
 
     @JavascriptInterface fun onVideoFound(found: Boolean) { try { onVideoFound(found) } catch (_: Throwable) {} }
     @JavascriptInterface fun onUrlChanged(url: String) { try { onUrlChanged(url) } catch (_: Throwable) {} }
+    @JavascriptInterface fun onMediaUrl(url: String) { try { if (url.isNotBlank()) onMediaUrl(url) } catch (_: Throwable) {} }
     @JavascriptInterface fun onLog(msg: String) { try { onLog(msg) } catch (_: Throwable) {} }
 }
 
@@ -69,6 +71,8 @@ fun WebViewBox(
     onUrlChanged: (String) -> Unit,
     onLog: (String) -> Unit,
     onWebViewReady: (WebView) -> Unit,
+    /** 페이지가 요청/로딩한 미디어 스트림 URL(.m3u8 / .mp4 등)이 감지될 때 호출. */
+    onMediaUrl: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var progress by remember { mutableIntStateOf(0) }
@@ -208,6 +212,19 @@ fun WebViewBox(
                         view?.injectAudioCaptureScript()
                     }
 
+                    // ★ 미디어 스트림 URL 감지 (.m3u8 / .mp4 등) — 요청 단계에서 포착
+                    override fun shouldInterceptRequest(
+                        view: WebView?, request: WebResourceRequest?
+                    ): android.webkit.WebResourceResponse? {
+                        try {
+                            val u = request?.url?.toString()
+                            if (u != null && MediaUrlUtils.isMediaStreamUrl(u)) {
+                                onMediaUrl(u)
+                            }
+                        } catch (_: Throwable) {}
+                        return super.shouldInterceptRequest(view, request)
+                    }
+
                     // ★ SPA URL 변경 감지 (YouTube 등)
                     override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
                         super.doUpdateVisitedHistory(view, url, isReload)
@@ -242,7 +259,7 @@ fun WebViewBox(
                 }
 
                 wv.addJavascriptInterface(
-                    JsBridge(onCaption, onAudioChunk, onVideoFound, onUrlChanged, onLog),
+                    JsBridge(onCaption, onAudioChunk, onVideoFound, onUrlChanged, onLog, onMediaUrl),
                     "AndroidBridge"
                 )
 

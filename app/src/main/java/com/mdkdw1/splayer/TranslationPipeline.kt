@@ -23,7 +23,7 @@ class TranslationPipeline(
     )
 
     init {
-        // 저장되어 있던 배속 보정 값(1.0x ~ 2.0x)을 즉시 반영
+        // 저장되어 있던 배속 보정 값(1.0x ~ 4.0x)을 즉시 반영
         engine.setSpeedCorrection(SpeedCorrection.current)
     }
 

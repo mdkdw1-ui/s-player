@@ -33,7 +33,9 @@ import kotlin.math.roundToInt
  * - 터치 잠금 모드: 영상 조작을 방해하지 않음 (알림에서 해제)
  * - 설정(글자 크기/배경/표시 모드)은 서비스 재시작 후에도 유지
  * - 1.5x 이상 배속 재생 시 다음 줄 미리보기 표시 지원
- * - 외부 브라우저/앱 배속 재생 보정 버튼(1.0x → 1.25x → 1.5x → 2.0x 순환, SharedPreferences 저장)
+ * - 외부 브라우저/앱 배속 재생 보정 버튼(1.0x → 1.25x → 1.5x → 2.0x → 2.5x → 3.0x → 4.0x 순환, SharedPreferences 저장)
+ * - 무음/광고/다음 영상 전환에도 사라지지 않고 유지되며, 소리가 없을 땐 헤더에 "소리 대기 중..." 상태만
+ *   조용히 표시하고 직전 자막은 그대로 둔다. 새 소리가 들리면 즉시 새 자막으로 갱신된다.
  */
 class FloatingSubtitleService : Service() {
 
@@ -85,6 +87,15 @@ class FloatingSubtitleService : Service() {
         }
 
         /**
+         * 음성 입력이 잠시 없을 때 헤더에 "소리 대기 중..." 상태만 조용히 표시한다.
+         * (자막 텍스트/창은 사라지지 않으며, 새 자막이 오면 자동으로 해제된다.)
+         */
+        fun setIdle(waiting: Boolean) {
+            val svc = instance ?: return
+            svc.mainHandler.post { svc.applyIdle(waiting) }
+        }
+
+        /**
          * 플레이어 화면 카드 등에서 배속 보정 값이 바뀌면 실행 중인 플로팅 창 버튼도 즉시 동기화한다.
          */
         fun syncSpeedCorrection(speed: Float) {
@@ -121,6 +132,7 @@ class FloatingSubtitleService : Service() {
     private var translatedTextView: TextView? = null
     private var nextPreviewTextView: TextView? = null
     private var speedBadgeView: TextView? = null
+    private var waitingView: TextView? = null
     private var speedBtn: TextView? = null
     private var modeBtn: TextView? = null
     private var opacityBtn: TextView? = null
@@ -130,8 +142,9 @@ class FloatingSubtitleService : Service() {
     private var bgAlpha: Int = 205 // 0~255
     private var displayMode: DisplayMode = DisplayMode.DUAL
     private var touchLocked: Boolean = false
-    // 외부 브라우저/앱 배속 재생 역배속 보정 값 (1.0x ~ 2.0x)
+    // 외부 브라우저/앱 배속 재생 역배속 보정 값 (1.0x ~ 4.0x)
     private var speedCorrection: Float = 1.0f
+    private var idleWaiting: Boolean = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -262,7 +275,7 @@ class FloatingSubtitleService : Service() {
             setPadding(dp(6), 0, dp(6), 0)
         }
 
-        // 배속 순환 버튼: 1.0x → 1.25x → 1.5x → 2.0x → 1.0x (SharedPreferences 저장 + 엔진/VM 즉시 반영)
+        // 배속 순환 버튼: 1.0x → 1.25x → 1.5x → 2.0x → 2.5x → 3.0x → 4.0x → 1.0x (SharedPreferences 저장 + 엔진/VM 즉시 반영)
         speedBtn = makeControlButton(SpeedCorrection.buttonLabel(speedCorrection)) {
             speedCorrection = StretchPrefs.cycleAndSave(this@FloatingSubtitleService)
             applySpeedButton()
@@ -310,7 +323,17 @@ class FloatingSubtitleService : Service() {
             stopSelf()
         }
 
+        // 무음/대기 상태 표시(자막 내용은 유지, 헤더에만 조용히 표시)
+        waitingView = TextView(this).apply {
+            text = "소리 대기 중..."
+            setTextColor(Color.rgb(161, 161, 170))
+            textSize = 10f
+            visibility = if (idleWaiting) View.VISIBLE else View.GONE
+            setPadding(dp(6), 0, dp(4), 0)
+        }
+
         header.addView(titleView)
+        header.addView(waitingView)
         controls.addView(speedBadgeView)
         controls.addView(speedBtn)
         controls.addView(modeBtn)
@@ -384,6 +407,12 @@ class FloatingSubtitleService : Service() {
     }
 
     /** 선택된 배속 보정 값을 버튼에 반영한다. 1.0x 초과면 호박색 굵은 글씨 + 배지 배경으로 명확히 표시. */
+    /** 헤더의 상태 표시만 바꾼다. 자막 텍스트/창 불투명도/가시성은 건드리지 않는다. */
+    private fun applyIdle(waiting: Boolean) {
+        idleWaiting = waiting
+        waitingView?.visibility = if (waiting) View.VISIBLE else View.GONE
+    }
+
     private fun applySpeedButton() {
         val btn = speedBtn ?: return
         val active = SpeedCorrection.isActive(speedCorrection)
@@ -489,29 +518,36 @@ class FloatingSubtitleService : Service() {
 
     private fun postUpdate(cue: PendingCue) {
         mainHandler.post {
-            val orig = cue.original.trim()
-            val trans = cue.translated.trim().ifBlank { orig }
-            originalTextView?.text = if (orig.isNotBlank() && (orig != trans || displayMode == DisplayMode.ORIGINAL_ONLY)) orig else ""
-            translatedTextView?.text = trans
-            translatedTextView?.setTextColor(
-                if (cue.isFinal) Color.WHITE else Color.rgb(212, 212, 216)
-            )
+            try {
+                val orig = cue.original.trim()
+                val trans = cue.translated.trim().ifBlank { orig }
+                if (orig.isBlank() && trans.isBlank()) return@post
+                originalTextView?.text = if (orig.isNotBlank() && (orig != trans || displayMode == DisplayMode.ORIGINAL_ONLY)) orig else ""
+                translatedTextView?.text = trans
+                translatedTextView?.setTextColor(
+                    if (cue.isFinal) Color.WHITE else Color.rgb(212, 212, 216)
+                )
+                // 새 자막이 들어왔으니 대기 표시는 즉시 해제
+                applyIdle(false)
 
-            if (cue.playbackSpeed >= 1.25f || cue.playbackSpeed <= 0.75f) {
-                speedBadgeView?.text = "%.2fx".format(cue.playbackSpeed)
-                speedBadgeView?.visibility = View.VISIBLE
-            } else {
-                speedBadgeView?.visibility = View.GONE
+                if (cue.playbackSpeed >= 1.25f || cue.playbackSpeed <= 0.75f) {
+                    speedBadgeView?.text = "%.2fx".format(cue.playbackSpeed)
+                    speedBadgeView?.visibility = View.VISIBLE
+                } else {
+                    speedBadgeView?.visibility = View.GONE
+                }
+
+                if (!cue.nextPreview.isNullOrBlank()) {
+                    nextPreviewTextView?.text = "다음 · ${cue.nextPreview}"
+                    nextPreviewTextView?.visibility = View.VISIBLE
+                } else {
+                    nextPreviewTextView?.visibility = View.GONE
+                }
+
+                applyDisplayMode()
+            } catch (e: Exception) {
+                LogBus.log(TAG, "자막 갱신 예외(무시): ${e.message}")
             }
-
-            if (!cue.nextPreview.isNullOrBlank()) {
-                nextPreviewTextView?.text = "다음 · ${cue.nextPreview}"
-                nextPreviewTextView?.visibility = View.VISIBLE
-            } else {
-                nextPreviewTextView?.visibility = View.GONE
-            }
-
-            applyDisplayMode()
         }
     }
 
@@ -519,6 +555,7 @@ class FloatingSubtitleService : Service() {
         isRunning = false
         if (instance === this) instance = null
         pendingCue = null
+        waitingView = null
         mainHandler.removeCallbacksAndMessages(null)
         try {
             rootView?.let { windowManager?.removeView(it) }

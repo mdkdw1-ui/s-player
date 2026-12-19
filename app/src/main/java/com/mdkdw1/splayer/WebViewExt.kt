@@ -85,6 +85,44 @@ fun WebView.injectAudioCaptureScript() {
           if (v) v.playbackRate = s;
         };
 
+        // ===== 미디어 스트림 URL 감지 (.m3u8 / .mp4 등) → 앱 내 무음 자막 플레이어로 원탭 전환 =====
+        try {
+          var reportedMedia = {};
+          var mediaExtRe = new RegExp('\\.(m3u8|mp4|m4v|webm|mkv|mov|m4a|mp3|ogg|oga|opus|aac|3gp)$');
+          function isMediaStreamUrl(u) {
+            if (!u || typeof u !== 'string') return false;
+            var s = u.split('#')[0].split('?')[0].toLowerCase();
+            if (s.indexOf('http') !== 0) return false;
+            return mediaExtRe.test(s);
+          }
+          function reportMedia(u) {
+            if (!isMediaStreamUrl(u)) return;
+            if (reportedMedia[u]) return;
+            reportedMedia[u] = true;
+            try { AndroidBridge.onMediaUrl(u); } catch (e) {}
+          }
+          function scanMedia() {
+            try {
+              var els = document.querySelectorAll('video, audio, source');
+              for (var i = 0; i < els.length; i++) {
+                var el = els[i];
+                reportMedia(el.currentSrc || el.src || '');
+                if (el.getAttribute) reportMedia(el.getAttribute('src') || '');
+              }
+              if (window.performance && performance.getEntriesByType) {
+                var entries = performance.getEntriesByType('resource');
+                for (var k = 0; k < entries.length; k++) reportMedia(entries[k].name || '');
+              }
+            } catch (e) {}
+          }
+          window.__splayerScanMedia = scanMedia;
+          scanMedia();
+          setInterval(scanMedia, 2000);
+          log('미디어 URL 감지 활성화');
+        } catch (e) {
+          log('미디어 URL 감지 실패: ' + e);
+        }
+
         // ===== SPA URL 변경 감지 =====
         try {
           var lastUrl = location.href;
