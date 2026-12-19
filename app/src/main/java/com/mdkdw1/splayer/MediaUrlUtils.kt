@@ -102,6 +102,44 @@ object MediaUrlUtils {
         return l.startsWith("http://") || l.startsWith("https://")
     }
 
+    /** URL 의 스킴(소문자). 스킴이 없으면 null. (순수 Kotlin — android.net.Uri 불필요) */
+    fun playbackScheme(url: String?): String? {
+        val t = url?.trim().orEmpty()
+        if (t.isEmpty()) return null
+        val idx = t.indexOf("://")
+        if (idx <= 0) return null
+        val scheme = t.substring(0, idx).lowercase()
+        if (!scheme.first().isLetter()) return null
+        if (!scheme.all { it.isLetterOrDigit() || it == '+' || it == '-' || it == '.' }) return null
+        return scheme
+    }
+
+    private val PLAYBACK_SCHEMES = setOf("http", "https", "file", "content")
+
+    /**
+     * v0.9.1: ExoPlayer 에 넘겨도 되는 재생 URL 인지 검사한다.
+     * 빈 문자열·공백·스킴 없음·지원하지 않는 스킴·호스트 없는 http(s) URL 을 걸러
+     * `MediaItem.Builder().setUri` / `DefaultMediaSourceFactory` 에서의 크래시를 막는다.
+     */
+    fun isValidPlaybackUrl(url: String?): Boolean {
+        val t = url?.trim().orEmpty()
+        if (t.isEmpty()) return false
+        if (t.any { it.isWhitespace() || it.isISOControl() }) return false
+        val scheme = playbackScheme(t) ?: return false
+        if (scheme !in PLAYBACK_SCHEMES) return false
+        val rest = t.substring(scheme.length + 3)
+        if (rest.isBlank()) return false
+        if (scheme == "http" || scheme == "https") {
+            // authority(호스트)가 비어 있으면 안 된다. 예: "https:///v.mp4", "https://"
+            val authority = rest.substringBefore('/').substringBefore('?').substringBefore('#')
+            val host = authority.substringAfterLast('@')
+            if (host.isBlank() || host.startsWith(":")) return false
+            return true
+        }
+        // file:///... , content://...
+        return true
+    }
+
     fun isHlsUrl(url: String): Boolean = isHttpUrl(url) && pathOf(url).endsWith(".m3u8")
 
     /** 통합 매니페스트(.m3u8 / .mpd) 여부. */
@@ -273,6 +311,13 @@ object MediaUrlUtils {
                 StreamSelection(videoUrl = incoming.url, audioUrl = null)
 
             MediaStreamRole.AUDIO -> {
+                // v0.9.1: 이미 다른 그룹의 비디오가 선택돼 있으면 그 그룹과 호환되지 않는 오디오는 버린다.
+                // (다중 스레드 감지 순서가 뒤바뀔 때 비디오 · 다른 그룹 오디오가 섞이는 것을 막는다.)
+                if (curVideoInfo != null && curVideoInfo.isVideo &&
+                    !curVideoInfo.isLoop && !isCompatibleGroup(curVideoInfo, incoming)
+                ) {
+                    return current
+                }
                 // 같은 URL(쿼리 제외)이 이미 오디오 슬롯에 있으면 기존 원본 유지.
                 val curAudioInfo = current.audioUrl?.let { classifyStream(it) }
                 if (curAudioInfo != null && curAudioInfo.normalizedUrl == incoming.normalizedUrl) {

@@ -45,5 +45,14 @@ enum class WhisperModel(
         url = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-medium.bin",
         sizeMb = 1500,
         description = "오프라인, 매우 정확, 매우 느림"
-    )
+    );
+
+    companion object {
+        /**
+         * v0.9.1: 앱 첫 실행부터 선택되는 기본 Whisper 모델.
+         * 클라우드 Groq Large-v3 라 로컬 모델 다운로드·저장 폴더 지정 없이 바로 STT 가 동작한다.
+         * (사용자가 메뉴에서 로컬 모델을 고르는 동작은 그대로 유지된다.)
+         */
+        val DEFAULT: WhisperModel = GROQ
+    }
 }

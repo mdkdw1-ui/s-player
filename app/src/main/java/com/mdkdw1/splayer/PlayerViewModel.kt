@@ -49,8 +49,9 @@ data class LiveCaptionState(
 )
 
 data class WhisperModelStatus(
-    val model: WhisperModel = WhisperModel.TINY,
-    val installed: Boolean = false,
+    // v0.9.1: 기본 Whisper 모델 = Groq Large-v3 (클라우드라 설치 상태가 항상 true).
+    val model: WhisperModel = WhisperModel.DEFAULT,
+    val installed: Boolean = true,
     val downloading: Boolean = false,
     val progress: Float = 0f,
     val error: String? = null
@@ -208,6 +209,10 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     private var lastEmitAt = 0L
     private val emitThrottleMs = 300L
 
+    // v0.9.1: WebView shouldInterceptRequest / JS 브리지 등 다중 스레드에서 들어오는 스트림 감지를
+    // 직렬화하는 락. _detectedMediaUrl / _detectedAudioUrl 의 읽기-변경-쓰기를 보호한다.
+    private val mediaDetectLock = Any()
+
     init {
         // 저장된 역배속 보정 값을 먼저 복원한 뒤 파이프라인을 만든다.
         _speedCorrection.value = StretchPrefs.load(app)
@@ -217,6 +222,12 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         refreshModelFolder()
         refreshWebData()
         LogBus.log("VM", "init")
+        // v0.9.1: 이전 실행이 미처리 예외로 죽었다면 저장된 크래시 로그를 읽어 🐞 로그에 남기고 삭제한다.
+        try {
+            CrashLog.consumeAndLog(app.filesDir)
+        } catch (e: Throwable) {
+            LogBus.log("VM", "크래시 로그 복구 실패: ${e.message}")
+        }
 
         AudioCaptureService.onSamples = { samples, rate ->
             pipeline?.push(samples, sampleRate = rate)
@@ -690,35 +701,45 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
      * v0.9.0: 통합 매니페스트(.m3u8/.mpd) 최우선, 오디오 전용(/a/, a1.mp4 등)은 detectedAudioUrl 에
      * 보관하고 비디오 스트림과 페어링한다. loops/ 루프 영상은 본편 비디오가 있으면 후순위로 무시한다. */
     fun onMediaUrlDetected(url: String) {
-        val raw = url.trim()
-        val info = MediaUrlUtils.classifyStream(raw)
-        if (!info.isMedia) return
-        val current = MediaUrlUtils.StreamSelection(_detectedMediaUrl.value, _detectedAudioUrl.value)
-        val next = MediaUrlUtils.selectionAfterDetection(current, raw)
-        val changedVideo = next.videoUrl != current.videoUrl
-        val changedAudio = next.audioUrl != current.audioUrl
-        if (!changedVideo && !changedAudio) {
-            // 같은 스트림 재감지(쿼리만 다른 경우 포함) 또는 루프/매니페스트에 밀린 스트림.
-            if (info.isLoop && current.videoUrl != null) {
-                LogBus.log("VM", "루프 영상 후순위 무시: ${info.normalizedUrl.take(80)}")
+        // v0.9.1: shouldInterceptRequest(백그라운드 스레드)와 JS 브리지(메인 스레드)가 동시에 호출할 수 있어
+        // mediaDetectLock 으로 읽기-변경-쓰기를 직렬화한다. 어떤 예외도 앱을 죽이지 않게 여기서 막는다.
+        try {
+            val outcome = MediaDetectionCoordinator.detect(
+                lock = mediaDetectLock,
+                current = { MediaUrlUtils.StreamSelection(_detectedMediaUrl.value, _detectedAudioUrl.value) },
+                write = { sel ->
+                    _detectedMediaUrl.value = sel.videoUrl
+                    _detectedAudioUrl.value = sel.audioUrl
+                },
+                rawUrl = url
+            ) ?: return
+            val info = outcome.info
+            if (!outcome.changedVideo && !outcome.changedAudio) {
+                // 같은 스트림 재감지(쿼리만 다른 경우 포함) 또는 루프/매니페스트에 밀린 스트림.
+                if (outcome.ignoredLoop) {
+                    LogBus.log("VM", "루프 영상 후순위 무시: ${info.normalizedUrl.take(80)}")
+                }
+                return
             }
-            return
+            val next = outcome.selection
+            val roleLabel = when (info.role) {
+                MediaUrlUtils.MediaStreamRole.MANIFEST -> "통합 매니페스트"
+                MediaUrlUtils.MediaStreamRole.VIDEO -> if (info.isLoop) "비디오(루프·후순위)" else "비디오"
+                MediaUrlUtils.MediaStreamRole.AUDIO -> "오디오 전용"
+                MediaUrlUtils.MediaStreamRole.UNKNOWN -> "미디어"
+            }
+            val paired = if (next.videoUrl != null && next.pairedAudioUrl != null) " + 오디오 페어링" else ""
+            LogBus.log("VM", "미디어 스트림 감지[$roleLabel]$paired: ${info.normalizedUrl.take(120)}")
+        } catch (t: Throwable) {
+            LogBus.log("VM", "미디어 스트림 감지 처리 예외: ${t.message ?: t.javaClass.simpleName}")
         }
-        _detectedMediaUrl.value = next.videoUrl
-        _detectedAudioUrl.value = next.audioUrl
-        val roleLabel = when (info.role) {
-            MediaUrlUtils.MediaStreamRole.MANIFEST -> "통합 매니페스트"
-            MediaUrlUtils.MediaStreamRole.VIDEO -> if (info.isLoop) "비디오(루프·후순위)" else "비디오"
-            MediaUrlUtils.MediaStreamRole.AUDIO -> "오디오 전용"
-            MediaUrlUtils.MediaStreamRole.UNKNOWN -> "미디어"
-        }
-        val paired = if (next.videoUrl != null && next.pairedAudioUrl != null) " + 오디오 페어링" else ""
-        LogBus.log("VM", "미디어 스트림 감지[$roleLabel]$paired: ${info.normalizedUrl.take(120)}")
     }
 
     fun clearDetectedMediaUrl() {
-        _detectedMediaUrl.value = null
-        _detectedAudioUrl.value = null
+        synchronized(mediaDetectLock) {
+            _detectedMediaUrl.value = null
+            _detectedAudioUrl.value = null
+        }
     }
 
     /**
@@ -727,41 +748,52 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
      * TeeAudioProcessor 로 실시간 수집해 자막을 만든다(볼륨 0·기기 미디어 볼륨 0 이어도 자막 생성).
      */
     fun playMediaInApp(url: String, silent: Boolean = true) {
-        val target = url.trim()
-        if (target.isEmpty()) return
-        // v0.9.0: 같은 페이지에서 비디오와 함께 감지된 분리 오디오 URL 을 페어링해 ExoPlayerBox 로 넘긴다.
-        val detectedVideo = _detectedMediaUrl.value
-        val audioCandidate = if (detectedVideo == null ||
-            MediaUrlUtils.normalizeUrl(detectedVideo) == MediaUrlUtils.normalizeUrl(target)
-        ) _detectedAudioUrl.value else null
-        val pairedAudio = MediaUrlUtils.pairAudioUrl(target, audioCandidate)
-        _audioTrackUrl.value = pairedAudio
-        _silentSubtitleMode.value = silent
-        _videoUrl.value = target
-        _mode.value = PlayerMode.LOCAL
-        _detectedMediaUrl.value = null
-        _detectedAudioUrl.value = null
-        // v0.8.8: STT 결과 패널/펼친 도구 카드를 닫아 ExoPlayerBox 영상이 바로 보이게 한다.
-        _videoRevealSignal.update { it + 1 }
+        // v0.9.1: 재생 클릭 경로에서 발생하는 모든 예외를 앱 크래시 대신 로그로 남긴다.
+        try {
+            val target = url.trim()
+            if (!MediaUrlUtils.isValidPlaybackUrl(target)) {
+                LogBus.log("VM", "앱 내 플레이어 재생 무시: 유효하지 않은 스트림 URL")
+                return
+            }
+            // v0.9.0: 같은 페이지에서 비디오와 함께 감지된 분리 오디오 URL 을 페어링해 ExoPlayerBox 로 넘긴다.
+            val pairedAudio = synchronized(mediaDetectLock) {
+                val detectedVideo = _detectedMediaUrl.value
+                val audioCandidate = if (detectedVideo == null ||
+                    MediaUrlUtils.normalizeUrl(detectedVideo) == MediaUrlUtils.normalizeUrl(target)
+                ) _detectedAudioUrl.value else null
+                _detectedMediaUrl.value = null
+                _detectedAudioUrl.value = null
+                MediaUrlUtils.pairAudioUrl(target, audioCandidate)
+                    ?.takeIf { MediaUrlUtils.isValidPlaybackUrl(it) }
+            }
+            _audioTrackUrl.value = pairedAudio
+            _silentSubtitleMode.value = silent
+            _videoUrl.value = target
+            _mode.value = PlayerMode.LOCAL
+            // v0.8.8: STT 결과 패널/펼친 도구 카드를 닫아 ExoPlayerBox 영상이 바로 보이게 한다.
+            _videoRevealSignal.update { it + 1 }
 
-        // v0.8.9: URL 전체 다운로드 스트리밍 STT(기존 runUrlSttStreaming)는 취소하고
-        // ExoPlayer 실시간 PCM 자막을 우선 사용한다(중복 STT 호출 방지).
-        streamSttJob?.cancel()
-        streamSttJob = null
-        streamSttGeneration++
-        _streamingStt.value = false
-        resetSegmentBuffer()
-        clearSubtitleTrack()
-        _lastStreamInfo.value = null
-        _subtitle.value = SubtitleCue()
-        _sttState.value = SttState()
-        _liveCaption.value = LiveCaptionState()
+            // v0.8.9: URL 전체 다운로드 스트리밍 STT(기존 runUrlSttStreaming)는 취소하고
+            // ExoPlayer 실시간 PCM 자막을 우선 사용한다(중복 STT 호출 방지).
+            streamSttJob?.cancel()
+            streamSttJob = null
+            streamSttGeneration++
+            _streamingStt.value = false
+            resetSegmentBuffer()
+            clearSubtitleTrack()
+            _lastStreamInfo.value = null
+            _subtitle.value = SubtitleCue()
+            _sttState.value = SttState()
+            _liveCaption.value = LiveCaptionState()
 
-        val pcm = _subtitleEnabled.value
-        _pcmLiveEnabled.value = pcm
-        if (!pcm) pcmEngine?.setActive(false)
-        val audioLabel = pairedAudio?.let { "분리오디오=${MediaUrlUtils.displayName(it)}" } ?: "분리오디오=없음"
-        LogBus.log("VM", "앱 내 플레이어 재생: ${target.take(100)} ($audioLabel, 무음=$silent, PCM실시간자막=$pcm)")
+            val pcm = _subtitleEnabled.value
+            _pcmLiveEnabled.value = pcm
+            if (!pcm) pcmEngine?.setActive(false)
+            val audioLabel = pairedAudio?.let { "분리오디오=${MediaUrlUtils.displayName(it)}" } ?: "분리오디오=없음"
+            LogBus.log("VM", "앱 내 플레이어 재생: ${target.take(100)} ($audioLabel, 무음=$silent, PCM실시간자막=$pcm)")
+        } catch (t: Throwable) {
+            LogBus.log("VM", "앱 내 플레이어 재생 처리 예외: ${t.message ?: t.javaClass.simpleName}")
+        }
     }
 
     fun runLocalStt(uri: Uri) {
@@ -1014,8 +1046,10 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     fun navigateToInput() {
         val target = WebUrlUtils.normalizeAddressInput(_urlInput.value)
         if (target.isEmpty()) return
-        _detectedMediaUrl.value = null
-        _detectedAudioUrl.value = null
+        synchronized(mediaDetectLock) {
+            _detectedMediaUrl.value = null
+            _detectedAudioUrl.value = null
+        }
         // http/https + WebView 내부 URL(about:/data:/blob:)만 직접 로드한다.
         // intent:// · market:// · tel: · mailto: 등은 스킴 필터가 처리하므로 여기서는 막는다.
         if (!WebUrlUtils.isHttpUrl(target) && !WebUrlUtils.isInternalUrl(target)) {
@@ -1035,8 +1069,10 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         // 다른 페이지로 이동했을 때만(onPageStarted 등) 이전 페이지에서 감지된 미디어 스트림
         // (비디오·분리 오디오) 안내를 지운다. 같은 URL 의 onPageFinished/히스토리 콜백에서는 유지.
         if (prev != url) {
-            if (_detectedMediaUrl.value != null) _detectedMediaUrl.value = null
-            if (_detectedAudioUrl.value != null) _detectedAudioUrl.value = null
+            synchronized(mediaDetectLock) {
+                if (_detectedMediaUrl.value != null) _detectedMediaUrl.value = null
+                if (_detectedAudioUrl.value != null) _detectedAudioUrl.value = null
+            }
         }
     }
 

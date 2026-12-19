@@ -669,7 +669,7 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
         ) {
             WhisperModel.values().forEach { m ->
                 val installed = remember(m) {
-                    WhisperModelDownloader.isInstalled(ctx, m)
+                    m.isCloud || WhisperModelDownloader.isInstalled(ctx, m)
                 }
                 DropdownMenuItem(
                     text = { Text("${m.displayName} (${m.sizeMb}MB)${if (installed) " ✓" else ""}") },
@@ -852,7 +852,9 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
         }
 
         // ===== 모델 저장 폴더 미지정 안내 (v0.8.8: 로컬 모드도 기본 숨김 — ⚙/⋮ 펼침 시에만) =====
-        if (!modelFolderReady && WebLayoutPolicy.showExpandedControls(webMode, webToolsExpanded, sttPanelOpen)) {
+        // v0.9.1: 기본 모델 Groq Large-v3(클라우드)는 로컬 저장 폴더가 필요 없으므로
+        // 로컬 모델을 선택했을 때만 폴더 지정 안내를 띄운다.
+        if (!whisperModel.model.isCloud && !modelFolderReady && WebLayoutPolicy.showExpandedControls(webMode, webToolsExpanded, sttPanelOpen)) {
             SPlayerPanel(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
                 gradient = listOf(Color(0xFF2A2113), Color(0xFF14100B)),
@@ -1316,24 +1318,44 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                 }
             } else {
                 when (mode) {
-                    PlayerMode.LOCAL -> ExoPlayerBox(
-                        url = videoUrl,
-                        speed = speed,
-                        audioUrl = audioTrackUrl,
-                        subtitleFile = sttState.srtPath?.let { java.io.File(it) },
-                        subtitleSizeFraction = subtitleSize,
-                        subtitleEnabled = subtitleEnabled,
-                        subtitleOffsetSec = subtitleOffset,
-                        onPlaybackPosition = { vm.updatePlaybackPosition(it) },
-                        useExternalSubtitle = streamingStt || subtitleTrack.isNotEmpty(),
-                        muted = silentSubtitleMode,
-                        livePcmEnabled = pcmLiveEnabled && subtitleEnabled,
-                        liveStatusText = liveStatusText,
-                        liveStatusIsError = liveStatusIsError,
-                        onPcmSamples16k = { samples, length -> vm.onPcmSamples16k(samples, length) },
-                        onPcmCaptureActive = { active -> vm.onPcmCaptureState(active) },
-                        modifier = Modifier.fillMaxSize()
-                    )
+                    PlayerMode.LOCAL -> {
+                        // v0.9.1: 비어 있거나 유효하지 않은 URL 은 ExoPlayerBox 로 넘기지 않고 안전 안내를 보여준다.
+                        val safeVideoUrl = videoUrl.trim()
+                        val safeAudioUrl = audioTrackUrl?.trim()?.takeIf {
+                            it.isNotEmpty() && it != safeVideoUrl && MediaUrlUtils.isValidPlaybackUrl(it)
+                        }
+                        if (MediaUrlUtils.isValidPlaybackUrl(safeVideoUrl)) {
+                            ExoPlayerBox(
+                                url = safeVideoUrl,
+                                speed = speed,
+                                audioUrl = safeAudioUrl,
+                                subtitleFile = sttState.srtPath?.let { java.io.File(it) },
+                                subtitleSizeFraction = subtitleSize,
+                                subtitleEnabled = subtitleEnabled,
+                                subtitleOffsetSec = subtitleOffset,
+                                onPlaybackPosition = { vm.updatePlaybackPosition(it) },
+                                useExternalSubtitle = streamingStt || subtitleTrack.isNotEmpty(),
+                                muted = silentSubtitleMode,
+                                livePcmEnabled = pcmLiveEnabled && subtitleEnabled,
+                                liveStatusText = liveStatusText,
+                                liveStatusIsError = liveStatusIsError,
+                                onPcmSamples16k = { samples, length -> vm.onPcmSamples16k(samples, length) },
+                                onPcmCaptureActive = { active -> vm.onPcmCaptureState(active) },
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        } else {
+                            Box(
+                                modifier = Modifier.fillMaxSize(),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    "재생할 스트림 주소가 없습니다",
+                                    color = SPalette.TextSecondary,
+                                    fontSize = 12.sp
+                                )
+                            }
+                        }
+                    }
                     PlayerMode.WEBVIEW -> WebViewBox(
                         loadUrl = loadUrl,
                         speed = speed,
@@ -1400,8 +1422,14 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                 if (WebLayoutPolicy.showMediaCapsule(webMode, detectedMediaUrl, sttPanelOpen)) {
                     val mediaUrl = detectedMediaUrl!!
                     MediaCapsuleBanner(
-                        onSilent = { vm.playMediaInApp(mediaUrl, silent = true) },
-                        onPlay = { vm.playMediaInApp(mediaUrl, silent = false) },
+                        onSilent = {
+                            try { vm.playMediaInApp(mediaUrl, silent = true) }
+                            catch (t: Throwable) { LogBus.log("UI", "무음 자막 클릭 처리 예외: ${t.message}") }
+                        },
+                        onPlay = {
+                            try { vm.playMediaInApp(mediaUrl, silent = false) }
+                            catch (t: Throwable) { LogBus.log("UI", "재생 클릭 처리 예외: ${t.message}") }
+                        },
                         onDismiss = { vm.clearDetectedMediaUrl() },
                         modifier = Modifier
                             .align(Alignment.BottomCenter)

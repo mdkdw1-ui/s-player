@@ -19,16 +19,19 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.Tracks
@@ -43,6 +46,7 @@ import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
 import com.mdkdw1.splayer.audio.ExoPcmAudioTap
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -105,8 +109,27 @@ fun ExoPlayerBox(
         }
     }
 
+    // v0.9.1: 비어 있거나 유효하지 않은 URL 은 ExoPlayer 에 넘기지 않는다.
+    val safeUrl = url.trim()
+    val urlValid = MediaUrlUtils.isValidPlaybackUrl(safeUrl)
     // v0.9.0: 분리 오디오 스트림이 같은 미디어 그룹의 오디오 전용 URL 이면 합쳐 재생한다.
-    val effectiveAudioUrl = remember(url, audioUrl) { MediaUrlUtils.pairAudioUrl(url, audioUrl) }
+    // v0.9.1: 유효하지 않은 오디오 URL·비디오와 같은 URL 은 합체 대상에서 제외한다.
+    val effectiveAudioUrl = remember(safeUrl, audioUrl) {
+        MediaUrlUtils.pairAudioUrl(safeUrl, audioUrl)
+            ?.takeIf { MediaUrlUtils.isValidPlaybackUrl(it) && it.trim() != safeUrl }
+    }
+
+    // 오프셋이 적용된 임시 SRT 파일 (리스너 폴백에서도 읽으므로 리스너보다 먼저 선언한다)
+    var adjustedSrtFile by remember { mutableStateOf<File?>(null) }
+
+    // v0.9.1: Player.Listener 콜백·오류 폴백에서 최신 파라미터를 읽기 위한 상태
+    val safeUrlState = rememberUpdatedState(safeUrl)
+    val subtitleFileState = rememberUpdatedState(adjustedSrtFile)
+    val subtitleEnabledState = rememberUpdatedState(subtitleEnabled)
+    val externalSubtitleState = rememberUpdatedState(useExternalSubtitle)
+    // v0.9.1: 합체(MergingMediaSource) 재생 중인지 / 이미 단일 스트림 폴백을 시도했는지
+    val mergedInUse = remember { mutableStateOf(false) }
+    val fallbackAttempted = remember { mutableStateOf(false) }
 
     // v0.9.0: 오디오 트랙 진단 — 재생 중인데 선택된 C.TRACK_TYPE_AUDIO 트랙이 0개면 배지/로그로 알린다.
     var audioTrackMissing by remember { mutableStateOf(false) }
@@ -118,34 +141,81 @@ fun ExoPlayerBox(
     DisposableEffect(player) {
         val listener = object : Player.Listener {
             override fun onIsPlayingChanged(playing: Boolean) {
-                isPlaying = playing
-                if (playing && hasSelectedAudioTrack == false) {
-                    audioTrackMissing = true
-                    if (!audioMissingLogged) {
-                        audioMissingLogged = true
-                        LogBus.log("ExoPcm", "오디오 트랙 없음")
+                // v0.9.1: 리스너 콜백에서 예외가 나면 메인 스레드가 죽어 앱이 크래시하므로 방어한다.
+                try {
+                    isPlaying = playing
+                    if (playing && hasSelectedAudioTrack == false) {
+                        audioTrackMissing = true
+                        if (!audioMissingLogged) {
+                            audioMissingLogged = true
+                            LogBus.log("ExoPcm", "오디오 트랙 없음")
+                        }
                     }
+                } catch (t: Throwable) {
+                    LogBus.log("ExoPlayer", "onIsPlayingChanged 처리 예외: ${t.message ?: t.javaClass.simpleName}")
                 }
             }
 
             override fun onTracksChanged(tracks: Tracks) {
-                val hasAudio = tracks.isTypeSelected(C.TRACK_TYPE_AUDIO)
-                hasSelectedAudioTrack = hasAudio
-                if (hasAudio) {
-                    audioTrackMissing = false
-                    audioMissingLogged = false
-                } else if (player.isPlaying) {
-                    audioTrackMissing = true
-                    if (!audioMissingLogged) {
-                        audioMissingLogged = true
-                        LogBus.log("ExoPcm", "오디오 트랙 없음")
+                try {
+                    val hasAudio = tracks.isTypeSelected(C.TRACK_TYPE_AUDIO)
+                    hasSelectedAudioTrack = hasAudio
+                    if (hasAudio) {
+                        audioTrackMissing = false
+                        audioMissingLogged = false
+                    } else if (player.isPlaying) {
+                        audioTrackMissing = true
+                        if (!audioMissingLogged) {
+                            audioMissingLogged = true
+                            LogBus.log("ExoPcm", "오디오 트랙 없음")
+                        }
                     }
+                } catch (t: Throwable) {
+                    LogBus.log("ExoPlayer", "onTracksChanged 처리 예외: ${t.message ?: t.javaClass.simpleName}")
+                }
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                // v0.9.1: MergingMediaSource 로 합체 재생 중 오류가 나면 크래시 대신 단일 스트림으로 1회 폴백한다.
+                try {
+                    LogBus.log(
+                        "ExoPlayer",
+                        "재생 오류(${error.errorCodeName}): ${(error.message ?: "").take(180)}"
+                    )
+                    if (mergedInUse.value && !fallbackAttempted.value) {
+                        fallbackAttempted.value = true
+                        mergedInUse.value = false
+                        val u = safeUrlState.value
+                        if (MediaUrlUtils.isValidPlaybackUrl(u)) {
+                            LogBus.log(
+                                "ExoPlayer",
+                                "합체 재생 실패 → 단일 스트림 폴백: ${MediaUrlUtils.displayName(u)}"
+                            )
+                            val item = buildPlayerMediaItem(
+                                u,
+                                subtitleFileState.value,
+                                subtitleEnabledState.value,
+                                externalSubtitleState.value
+                            )
+                            player.setMediaItem(item)
+                            player.prepare()
+                            player.play()
+                        }
+                    }
+                } catch (t: Throwable) {
+                    LogBus.log("ExoPlayer", "재생 오류 폴백 처리 실패: ${t.message ?: t.javaClass.simpleName}")
                 }
             }
         }
-        player.addListener(listener)
-        if (player.isPlaying) isPlaying = true
-        onDispose { player.removeListener(listener) }
+        try {
+            player.addListener(listener)
+            if (player.isPlaying) isPlaying = true
+        } catch (t: Throwable) {
+            LogBus.log("ExoPlayer", "플레이어 리스너 등록 실패: ${t.message ?: t.javaClass.simpleName}")
+        }
+        onDispose {
+            try { player.removeListener(listener) } catch (_: Throwable) {}
+        }
     }
     val pcmCaptureActive = livePcmEnabled && subtitleEnabled && isPlaying
     LaunchedEffect(pcmCaptureActive) {
@@ -158,14 +228,15 @@ fun ExoPlayerBox(
 
     // 무음 자막 모드: 스피커(플레이어) 볼륨만 0으로 만든다. 기기 미디어 볼륨과 무관하게 자막은 스트림 STT 로 생성된다.
     LaunchedEffect(muted) {
-        player.volume = if (muted) 0f else 1f
+        try {
+            player.volume = if (muted) 0f else 1f
+        } catch (t: Throwable) {
+            LogBus.log("ExoPlayer", "볼륨 적용 실패: ${t.message ?: t.javaClass.simpleName}")
+        }
     }
 
     // onPlaybackPosition 람다가 매 리컴포지션마다 새로 만들어져도 폴링 루프가 재시작되지 않게 한다.
     val positionCallback by rememberUpdatedState(onPlaybackPosition)
-
-    // 오프셋이 적용된 임시 SRT 파일
-    var adjustedSrtFile by remember { mutableStateOf<File?>(null) }
 
     // 오프셋 변경 시 SRT 재생성 (파일 IO 는 IO 디스패처에서)
     LaunchedEffect(subtitleFile, subtitleOffsetSec) {
@@ -193,52 +264,107 @@ fun ExoPlayerBox(
 
     // 미디어 로드
     val loadedUrl = remember { mutableStateOf<String?>(null) }
-    val loadKey = url + "\u0000" + (effectiveAudioUrl ?: "")
-    LaunchedEffect(url, effectiveAudioUrl, adjustedSrtFile, subtitleEnabled, useExternalSubtitle) {
+    val loadKey = safeUrl + "\u0000" + (effectiveAudioUrl ?: "")
+    LaunchedEffect(safeUrl, effectiveAudioUrl, adjustedSrtFile, subtitleEnabled, useExternalSubtitle) {
         // 새 미디어 로드: 오디오 트랙 진단 상태 초기화
         hasSelectedAudioTrack = null
         audioTrackMissing = false
         audioMissingLogged = false
+        fallbackAttempted.value = false
+        mergedInUse.value = false
 
-        val builder = MediaItem.Builder().setUri(url)
-        val srt = adjustedSrtFile
-        if (!useExternalSubtitle && subtitleEnabled && srt != null && srt.exists()) {
-            val subtitle = MediaItem.SubtitleConfiguration.Builder(Uri.fromFile(srt))
-                .setMimeType(MimeTypes.APPLICATION_SUBRIP)
-                .setLanguage("ko")
-                .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
-                .build()
-            builder.setSubtitleConfigurations(listOf(subtitle))
+        // v0.9.1: 빈 URL·공백·지원하지 않는 스킴은 로드하지 않고 로그만 남긴다(크래시 방지).
+        if (!urlValid) {
+            LogBus.log("ExoPlayer", "재생 URL 없음/유효하지 않음 → 로드 건너뜀: ${url.take(60)}")
+            loadedUrl.value = null
+            return@LaunchedEffect
         }
-        // 같은 영상에서 자막/오프셋만 바뀔 때는 재생 위치를 유지한다.
-        val sameUrl = loadedUrl.value == loadKey
-        val keepPosition = if (sameUrl) player.currentPosition else 0L
-        if (effectiveAudioUrl != null) {
-            // v0.9.0: 비디오 전용 + 오디오 전용 분리 스트림을 MergingMediaSource 로 합쳐 싱크 재생.
-            val factory = DefaultMediaSourceFactory(context)
-            val videoSource = factory.createMediaSource(builder.build())
-            val audioSource = factory.createMediaSource(
-                MediaItem.Builder().setUri(effectiveAudioUrl).build()
-            )
-            player.setMediaSource(MergingMediaSource(videoSource, audioSource))
-            if (!sameUrl) {
-                LogBus.log(
-                    "ExoPlayer",
-                    "분리 영상+오디오 합체 재생: ${MediaUrlUtils.displayName(url)} + ${MediaUrlUtils.displayName(effectiveAudioUrl)}"
-                )
+
+        try {
+            val videoItem = buildPlayerMediaItem(safeUrl, adjustedSrtFile, subtitleEnabled, useExternalSubtitle)
+            // 같은 영상에서 자막/오프셋만 바뀔 때는 재생 위치를 유지한다.
+            val sameUrl = loadedUrl.value == loadKey
+            val keepPosition = try {
+                if (sameUrl) player.currentPosition else 0L
+            } catch (_: Throwable) {
+                0L
             }
-        } else {
-            player.setMediaItem(builder.build())
+
+            var merged = false
+            if (effectiveAudioUrl != null && MediaUrlUtils.isValidPlaybackUrl(effectiveAudioUrl)) {
+                // v0.9.0: 비디오 전용 + 오디오 전용 분리 스트림을 MergingMediaSource 로 합쳐 싱크 재생.
+                // v0.9.1: 생성·설정·로드 실패 시 크래시하지 않고 단일 스트림으로 폴백한다.
+                try {
+                    val factory = DefaultMediaSourceFactory(context)
+                    val videoSource = factory.createMediaSource(videoItem)
+                    val audioSource = factory.createMediaSource(
+                        MediaItem.Builder().setUri(effectiveAudioUrl).build()
+                    )
+                    val merging = MergingMediaSource(videoSource, audioSource)
+                    player.setMediaSource(merging)
+                    merged = true
+                } catch (t: Throwable) {
+                    if (t is CancellationException) throw t
+                    LogBus.log(
+                        "ExoPlayer",
+                        "합체 재생 실패 → 단일 스트림 폴백: ${t.message ?: t.javaClass.simpleName}"
+                    )
+                    try {
+                        player.stop()
+                        player.clearMediaItems()
+                    } catch (_: Throwable) {
+                    }
+                    merged = false
+                }
+            }
+            if (merged) {
+                if (!sameUrl) {
+                    LogBus.log(
+                        "ExoPlayer",
+                        "분리 영상+오디오 합체 재생: ${MediaUrlUtils.displayName(safeUrl)} + ${MediaUrlUtils.displayName(effectiveAudioUrl ?: "")}"
+                    )
+                }
+            } else {
+                try {
+                    player.setMediaItem(videoItem)
+                } catch (t: Throwable) {
+                    if (t is CancellationException) throw t
+                    LogBus.log("ExoPlayer", "미디어 로드 실패(단일 스트림): ${t.message ?: t.javaClass.simpleName}")
+                    return@LaunchedEffect
+                }
+            }
+            mergedInUse.value = merged
+            try {
+                player.prepare()
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                LogBus.log("ExoPlayer", "prepare 실패: ${t.message ?: t.javaClass.simpleName}")
+            }
+            try {
+                if (sameUrl && keepPosition > 0) player.seekTo(keepPosition)
+            } catch (t: Throwable) {
+                LogBus.log("ExoPlayer", "seekTo 실패: ${t.message ?: t.javaClass.simpleName}")
+            }
+            try {
+                player.play()
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                LogBus.log("ExoPlayer", "play 실패: ${t.message ?: t.javaClass.simpleName}")
+            }
+            loadedUrl.value = loadKey
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            LogBus.log("ExoPlayer", "미디어 로드 예외: ${t.message ?: t.javaClass.simpleName}")
         }
-        player.prepare()
-        if (sameUrl && keepPosition > 0) player.seekTo(keepPosition)
-        player.play()
-        loadedUrl.value = loadKey
     }
 
     LaunchedEffect(speed) {
-        // 4.0x 까지 피치 유지(pitch=1.0) 배속을 그대로 ExoPlayer 에 전달한다.
-        player.playbackParameters = PlaybackParameters(speed.coerceIn(0.25f, 4.0f), 1.0f)
+        try {
+            // 4.0x 까지 피치 유지(pitch=1.0) 배속을 그대로 ExoPlayer 에 전달한다.
+            player.playbackParameters = PlaybackParameters(speed.coerceIn(0.25f, 4.0f), 1.0f)
+        } catch (t: Throwable) {
+            LogBus.log("ExoPlayer", "배속 적용 실패: ${t.message ?: t.javaClass.simpleName}")
+        }
     }
 
     // 재생 위치 콜백 (100ms 폴링)
@@ -347,6 +473,16 @@ fun ExoPlayerBox(
             }
         )
 
+        // v0.9.1: 유효하지 않은 URL 이면 PlayerView 대신 안전 안내를 띄운다.
+        if (!urlValid) {
+            Text(
+                text = "재생할 수 없는 스트림 주소입니다",
+                color = SPalette.TextSecondary,
+                fontSize = 12.sp,
+                modifier = Modifier.align(Alignment.Center)
+            )
+        }
+
         // 반투명 다크 캡슐 HUD 배지 (오디오 없음 경고 / 무음 자막 모드 / 실시간 자막 상태 / 현재 배속)
         val showLiveStatus = liveStatusText != null &&
             !(audioTrackMissing && liveStatusText.startsWith("🎧"))
@@ -397,6 +533,31 @@ fun ExoPlayerBox(
             }
         }
     }
+}
+
+/**
+ * v0.9.1: ExoPlayer 에 넘길 MediaItem 을 만든다. 외부 자막 설정이 실패해도 본 영상 로드는 막지 않는다.
+ */
+private fun buildPlayerMediaItem(
+    url: String,
+    srt: File?,
+    subtitleEnabled: Boolean,
+    useExternalSubtitle: Boolean
+): MediaItem {
+    val builder = MediaItem.Builder().setUri(url)
+    try {
+        if (!useExternalSubtitle && subtitleEnabled && srt != null && srt.exists()) {
+            val subtitle = MediaItem.SubtitleConfiguration.Builder(Uri.fromFile(srt))
+                .setMimeType(MimeTypes.APPLICATION_SUBRIP)
+                .setLanguage("ko")
+                .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
+                .build()
+            builder.setSubtitleConfigurations(listOf(subtitle))
+        }
+    } catch (t: Throwable) {
+        LogBus.log("ExoPlayer", "외부 자막 설정 실패: ${t.message ?: t.javaClass.simpleName}")
+    }
+    return builder.build()
 }
 
 /**

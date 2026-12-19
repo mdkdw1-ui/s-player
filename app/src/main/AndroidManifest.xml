@@ -10,6 +10,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
 
     <application
+        android:name=".SPlayerApp"
         android:allowBackup="true"
         android:label="S-Player"
         android:icon="@mipmap/ic_launcher"
