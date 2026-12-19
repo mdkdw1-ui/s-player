@@ -1,5 +1,6 @@
 package com.mdkdw1.splayer.audio
 
+import com.mdkdw1.splayer.LogBus
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -128,5 +129,31 @@ class ExoPcmAudioTapTest {
         tap.handleBuffer(stereo16(4800))
         // 매번 1600 샘플 내외
         assertTrue("first=$first second=${forwarded - first}", abs((forwarded - first) - 1600) <= 2)
+    }
+
+    // v0.9.0: 🐞 로그에서 즉시 확인 가능하게 첫 포맷(flush)·첫 버퍼 처리만 1회 기록
+    @Test
+    fun tap_logsFirstPcmFormatAndFirstBufferOnce() {
+        LogBus.clear()
+        try {
+            var forwarded = 0L
+            val tap = ExoPcmAudioTap(onSamples16k = { _, n -> forwarded += n })
+            tap.flush(48000, 2, PcmAudioConverter.ENCODING_PCM_16BIT)
+            tap.flush(48000, 2, PcmAudioConverter.ENCODING_PCM_16BIT) // 두 번째 flush 는 로그 없음
+            assertEquals(0L, forwarded)
+            tap.setCapturing(true)
+            tap.handleBuffer(stereo16(480))
+            tap.handleBuffer(stereo16(480)) // 두 번째 버퍼는 로그 없음
+
+            val lines = LogBus.lines.value
+            val formatLogs = lines.filter { it.contains("[ExoPcm] PCM 포맷 수신") }
+            val bufferLogs = lines.filter { it.contains("[ExoPcm] 첫 PCM 버퍼 처리") }
+            assertEquals(1, formatLogs.size)
+            assertEquals(1, bufferLogs.size)
+            assertTrue(formatLogs[0].contains("48000Hz 2ch"))
+            assertTrue(forwarded > 0L)
+        } finally {
+            LogBus.clear()
+        }
     }
 }

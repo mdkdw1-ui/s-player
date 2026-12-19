@@ -88,6 +88,7 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
     val externalLiveOn by vm.externalLiveOn.collectAsState()
     val silentSubtitleMode by vm.silentSubtitleMode.collectAsState()
     val detectedMediaUrl by vm.detectedMediaUrl.collectAsState()
+    val audioTrackUrl by vm.audioTrackUrl.collectAsState()
     val videoRevealSignal by vm.videoRevealSignal.collectAsState()
     val liveCaption by vm.liveCaption.collectAsState()
     val pcmLiveEnabled by vm.pcmLiveEnabled.collectAsState()
@@ -1318,6 +1319,7 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                     PlayerMode.LOCAL -> ExoPlayerBox(
                         url = videoUrl,
                         speed = speed,
+                        audioUrl = audioTrackUrl,
                         subtitleFile = sttState.srtPath?.let { java.io.File(it) },
                         subtitleSizeFraction = subtitleSize,
                         subtitleEnabled = subtitleEnabled,

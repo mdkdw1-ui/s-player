@@ -31,12 +31,15 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
+import androidx.media3.common.Tracks
 import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.audio.TeeAudioProcessor
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
 import com.mdkdw1.splayer.audio.ExoPcmAudioTap
@@ -48,6 +51,8 @@ import java.io.File
 fun ExoPlayerBox(
     url: String,
     speed: Float,
+    /** v0.9.0: 분리 오디오 전용 스트림 URL. 있으면 비디오와 MergingMediaSource 로 합쳐 싱크 재생한다. */
+    audioUrl: String? = null,
     subtitleFile: File? = null,
     subtitleSizeFraction: Float = 0.06f,
     subtitleEnabled: Boolean = true,
@@ -100,12 +105,42 @@ fun ExoPlayerBox(
         }
     }
 
+    // v0.9.0: 분리 오디오 스트림이 같은 미디어 그룹의 오디오 전용 URL 이면 합쳐 재생한다.
+    val effectiveAudioUrl = remember(url, audioUrl) { MediaUrlUtils.pairAudioUrl(url, audioUrl) }
+
+    // v0.9.0: 오디오 트랙 진단 — 재생 중인데 선택된 C.TRACK_TYPE_AUDIO 트랙이 0개면 배지/로그로 알린다.
+    var audioTrackMissing by remember { mutableStateOf(false) }
+    var hasSelectedAudioTrack by remember { mutableStateOf<Boolean?>(null) }
+    var audioMissingLogged by remember { mutableStateOf(false) }
+
     // v0.8.9: 재생 중일 때만 PCM 을 수집한다. 일시정지·자막 OFF·화면 이탈 시 수집/STT 를 멈춘다.
     var isPlaying by remember { mutableStateOf(false) }
     DisposableEffect(player) {
         val listener = object : Player.Listener {
             override fun onIsPlayingChanged(playing: Boolean) {
                 isPlaying = playing
+                if (playing && hasSelectedAudioTrack == false) {
+                    audioTrackMissing = true
+                    if (!audioMissingLogged) {
+                        audioMissingLogged = true
+                        LogBus.log("ExoPcm", "오디오 트랙 없음")
+                    }
+                }
+            }
+
+            override fun onTracksChanged(tracks: Tracks) {
+                val hasAudio = tracks.isTypeSelected(C.TRACK_TYPE_AUDIO)
+                hasSelectedAudioTrack = hasAudio
+                if (hasAudio) {
+                    audioTrackMissing = false
+                    audioMissingLogged = false
+                } else if (player.isPlaying) {
+                    audioTrackMissing = true
+                    if (!audioMissingLogged) {
+                        audioMissingLogged = true
+                        LogBus.log("ExoPcm", "오디오 트랙 없음")
+                    }
+                }
             }
         }
         player.addListener(listener)
@@ -158,7 +193,13 @@ fun ExoPlayerBox(
 
     // 미디어 로드
     val loadedUrl = remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(url, adjustedSrtFile, subtitleEnabled, useExternalSubtitle) {
+    val loadKey = url + "\u0000" + (effectiveAudioUrl ?: "")
+    LaunchedEffect(url, effectiveAudioUrl, adjustedSrtFile, subtitleEnabled, useExternalSubtitle) {
+        // 새 미디어 로드: 오디오 트랙 진단 상태 초기화
+        hasSelectedAudioTrack = null
+        audioTrackMissing = false
+        audioMissingLogged = false
+
         val builder = MediaItem.Builder().setUri(url)
         val srt = adjustedSrtFile
         if (!useExternalSubtitle && subtitleEnabled && srt != null && srt.exists()) {
@@ -170,13 +211,29 @@ fun ExoPlayerBox(
             builder.setSubtitleConfigurations(listOf(subtitle))
         }
         // 같은 영상에서 자막/오프셋만 바뀔 때는 재생 위치를 유지한다.
-        val sameUrl = loadedUrl.value == url
+        val sameUrl = loadedUrl.value == loadKey
         val keepPosition = if (sameUrl) player.currentPosition else 0L
-        player.setMediaItem(builder.build())
+        if (effectiveAudioUrl != null) {
+            // v0.9.0: 비디오 전용 + 오디오 전용 분리 스트림을 MergingMediaSource 로 합쳐 싱크 재생.
+            val factory = DefaultMediaSourceFactory(context)
+            val videoSource = factory.createMediaSource(builder.build())
+            val audioSource = factory.createMediaSource(
+                MediaItem.Builder().setUri(effectiveAudioUrl).build()
+            )
+            player.setMediaSource(MergingMediaSource(videoSource, audioSource))
+            if (!sameUrl) {
+                LogBus.log(
+                    "ExoPlayer",
+                    "분리 영상+오디오 합체 재생: ${MediaUrlUtils.displayName(url)} + ${MediaUrlUtils.displayName(effectiveAudioUrl)}"
+                )
+            }
+        } else {
+            player.setMediaItem(builder.build())
+        }
         player.prepare()
         if (sameUrl && keepPosition > 0) player.seekTo(keepPosition)
         player.play()
-        loadedUrl.value = url
+        loadedUrl.value = loadKey
     }
 
     LaunchedEffect(speed) {
@@ -290,8 +347,10 @@ fun ExoPlayerBox(
             }
         )
 
-        // 반투명 다크 캡슐 HUD 배지 (무음 자막 모드 / 실시간 자막 상태 / 현재 배속)
-        if (mutedHud != null || speedHud != null || liveStatusText != null) {
+        // 반투명 다크 캡슐 HUD 배지 (오디오 없음 경고 / 무음 자막 모드 / 실시간 자막 상태 / 현재 배속)
+        val showLiveStatus = liveStatusText != null &&
+            !(audioTrackMissing && liveStatusText.startsWith("🎧"))
+        if (mutedHud != null || speedHud != null || showLiveStatus || audioTrackMissing) {
             Row(
                 modifier = Modifier
                     .align(Alignment.TopStart)
@@ -299,6 +358,15 @@ fun ExoPlayerBox(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                if (audioTrackMissing) {
+                    GlassBadge(
+                        text = "⚠ 오디오 없음",
+                        tint = Color(0xFFFCA5A5),
+                        dotColor = SPalette.LiveRed,
+                        background = Color(0x990B1126),
+                        fontSize = 11
+                    )
+                }
                 if (mutedHud != null) {
                     GlassBadge(
                         text = mutedHud,
@@ -308,7 +376,7 @@ fun ExoPlayerBox(
                         fontSize = 11
                     )
                 }
-                if (liveStatusText != null) {
+                if (showLiveStatus && liveStatusText != null) {
                     GlassBadge(
                         text = liveStatusText,
                         tint = if (liveStatusIsError) Color(0xFFFCA5A5) else Color(0xFFBAE6FD),

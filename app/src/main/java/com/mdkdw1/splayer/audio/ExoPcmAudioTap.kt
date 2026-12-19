@@ -1,6 +1,7 @@
 package com.mdkdw1.splayer.audio
 
 import androidx.media3.exoplayer.audio.TeeAudioProcessor
+import com.mdkdw1.splayer.LogBus
 import java.nio.ByteBuffer
 
 /**
@@ -30,6 +31,10 @@ class ExoPcmAudioTap(
     private var channels = 0
     private var encoding = 0
     private var resampler: Resampler? = null
+
+    // v0.9.0: 🐞 로그에서 PCM 도달 여부를 즉시 확인할 수 있게 첫 포맷/첫 버퍼만 1회 기록한다.
+    private var formatLogged = false
+    private var firstBufferLogged = false
 
     private var monoBuf = FloatArray(4096)
     private var outBuf = FloatArray(4096)
@@ -64,6 +69,7 @@ class ExoPcmAudioTap(
     }
 
     override fun flush(sampleRateHz: Int, channelCount: Int, encoding: Int) {
+        var logMsg: String? = null
         synchronized(lock) {
             sourceRate = sampleRateHz
             channels = channelCount
@@ -74,11 +80,18 @@ class ExoPcmAudioTap(
             resampler = if (supported && sampleRateHz != targetRate) {
                 Resampler(sampleRateHz, targetRate)
             } else null
+            if (!formatLogged) {
+                formatLogged = true
+                logMsg = "PCM 포맷 수신: ${sampleRateHz}Hz ${channelCount}ch encoding=$encoding" +
+                    if (supported) "" else " (미지원)"
+            }
         }
+        logMsg?.let { LogBus.log("ExoPcm", it) }
     }
 
     override fun handleBuffer(buffer: ByteBuffer) {
         if (!capturing) return
+        var logMsg: String? = null
         synchronized(lock) {
             if (!formatValid) return
             val bps = PcmAudioConverter.bytesPerSample(encoding)
@@ -89,9 +102,11 @@ class ExoPcmAudioTap(
             val n = PcmAudioConverter.decodeToMono(buffer, channels, encoding, monoBuf)
             if (n <= 0) return
             val res = resampler
+            var forwarded = 0
             if (res == null) {
                 onSamples16k(monoBuf, n)
                 samplesForwarded += n
+                forwarded = n
             } else {
                 val needed = res.estimateOutputSize(n)
                 if (outBuf.size < needed) outBuf = FloatArray(needed)
@@ -99,10 +114,16 @@ class ExoPcmAudioTap(
                 if (outN > 0) {
                     onSamples16k(outBuf, outN)
                     samplesForwarded += outN
+                    forwarded = outN
                 }
             }
             buffersHandled++
+            if (forwarded > 0 && !firstBufferLogged) {
+                firstBufferLogged = true
+                logMsg = "첫 PCM 버퍼 처리: ${forwarded}샘플 (${sourceRate}Hz ${channels}ch → ${targetRate}Hz 모노)"
+            }
         }
+        logMsg?.let { LogBus.log("ExoPcm", it) }
     }
 
     /** 리샘플러 위상만 초기화(다음 버퍼부터 새로 시작). */

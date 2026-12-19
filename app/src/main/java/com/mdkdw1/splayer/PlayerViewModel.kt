@@ -133,6 +133,14 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     private val _detectedMediaUrl = MutableStateFlow<String?>(null)
     val detectedMediaUrl: StateFlow<String?> = _detectedMediaUrl
 
+    // v0.9.0: 분리 오디오 전용 스트림 URL (/a/, a1.mp4, .m4a 등). 비디오와 페어링해 합쳐 재생한다.
+    private val _detectedAudioUrl = MutableStateFlow<String?>(null)
+    val detectedAudioUrl: StateFlow<String?> = _detectedAudioUrl
+
+    // v0.9.0: 앱 내 플레이어에서 현재 영상과 합쳐 재생할 분리 오디오 URL (ExoPlayerBox audioUrl).
+    private val _audioTrackUrl = MutableStateFlow<String?>(null)
+    val audioTrackUrl: StateFlow<String?> = _audioTrackUrl
+
     // v0.8.8: playMediaInApp()/LOCAL 전환 시 영상이 바로 보이도록 STT 결과 패널·도구 펼침을 닫는 신호.
     private val _videoRevealSignal = MutableStateFlow(0)
     val videoRevealSignal: StateFlow<Int> = _videoRevealSignal
@@ -482,6 +490,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                         addSegment(seg)
                     },
                     onPlayableReady = { localPath ->
+                        _audioTrackUrl.value = null
                         _videoUrl.value = Uri.fromFile(java.io.File(localPath)).toString()
                         _mode.value = PlayerMode.LOCAL
                         LogBus.log("VM", "로컬 스트리밍 재생: $localPath")
@@ -677,16 +686,39 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         setSilentSubtitleMode(!_silentSubtitleMode.value)
     }
 
-    /** WebView/브라우저에서 감지된 미디어 스트림 URL 등록 (미디어가 아니거나 중복이면 무시). */
+    /** WebView/브라우저에서 감지된 미디어 스트림 URL 등록 (미디어가 아니거나 중복이면 무시).
+     * v0.9.0: 통합 매니페스트(.m3u8/.mpd) 최우선, 오디오 전용(/a/, a1.mp4 등)은 detectedAudioUrl 에
+     * 보관하고 비디오 스트림과 페어링한다. loops/ 루프 영상은 본편 비디오가 있으면 후순위로 무시한다. */
     fun onMediaUrlDetected(url: String) {
-        if (!MediaUrlUtils.isMediaStreamUrl(url)) return
-        if (_detectedMediaUrl.value == url) return
-        _detectedMediaUrl.value = url
-        LogBus.log("VM", "미디어 스트림 감지: ${url.take(120)}")
+        val raw = url.trim()
+        val info = MediaUrlUtils.classifyStream(raw)
+        if (!info.isMedia) return
+        val current = MediaUrlUtils.StreamSelection(_detectedMediaUrl.value, _detectedAudioUrl.value)
+        val next = MediaUrlUtils.selectionAfterDetection(current, raw)
+        val changedVideo = next.videoUrl != current.videoUrl
+        val changedAudio = next.audioUrl != current.audioUrl
+        if (!changedVideo && !changedAudio) {
+            // 같은 스트림 재감지(쿼리만 다른 경우 포함) 또는 루프/매니페스트에 밀린 스트림.
+            if (info.isLoop && current.videoUrl != null) {
+                LogBus.log("VM", "루프 영상 후순위 무시: ${info.normalizedUrl.take(80)}")
+            }
+            return
+        }
+        _detectedMediaUrl.value = next.videoUrl
+        _detectedAudioUrl.value = next.audioUrl
+        val roleLabel = when (info.role) {
+            MediaUrlUtils.MediaStreamRole.MANIFEST -> "통합 매니페스트"
+            MediaUrlUtils.MediaStreamRole.VIDEO -> if (info.isLoop) "비디오(루프·후순위)" else "비디오"
+            MediaUrlUtils.MediaStreamRole.AUDIO -> "오디오 전용"
+            MediaUrlUtils.MediaStreamRole.UNKNOWN -> "미디어"
+        }
+        val paired = if (next.videoUrl != null && next.pairedAudioUrl != null) " + 오디오 페어링" else ""
+        LogBus.log("VM", "미디어 스트림 감지[$roleLabel]$paired: ${info.normalizedUrl.take(120)}")
     }
 
     fun clearDetectedMediaUrl() {
         _detectedMediaUrl.value = null
+        _detectedAudioUrl.value = null
     }
 
     /**
@@ -697,10 +729,18 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     fun playMediaInApp(url: String, silent: Boolean = true) {
         val target = url.trim()
         if (target.isEmpty()) return
+        // v0.9.0: 같은 페이지에서 비디오와 함께 감지된 분리 오디오 URL 을 페어링해 ExoPlayerBox 로 넘긴다.
+        val detectedVideo = _detectedMediaUrl.value
+        val audioCandidate = if (detectedVideo == null ||
+            MediaUrlUtils.normalizeUrl(detectedVideo) == MediaUrlUtils.normalizeUrl(target)
+        ) _detectedAudioUrl.value else null
+        val pairedAudio = MediaUrlUtils.pairAudioUrl(target, audioCandidate)
+        _audioTrackUrl.value = pairedAudio
         _silentSubtitleMode.value = silent
         _videoUrl.value = target
         _mode.value = PlayerMode.LOCAL
         _detectedMediaUrl.value = null
+        _detectedAudioUrl.value = null
         // v0.8.8: STT 결과 패널/펼친 도구 카드를 닫아 ExoPlayerBox 영상이 바로 보이게 한다.
         _videoRevealSignal.update { it + 1 }
 
@@ -720,7 +760,8 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         val pcm = _subtitleEnabled.value
         _pcmLiveEnabled.value = pcm
         if (!pcm) pcmEngine?.setActive(false)
-        LogBus.log("VM", "앱 내 플레이어 재생: ${target.take(100)} (무음=$silent, PCM실시간자막=$pcm)")
+        val audioLabel = pairedAudio?.let { "분리오디오=${MediaUrlUtils.displayName(it)}" } ?: "분리오디오=없음"
+        LogBus.log("VM", "앱 내 플레이어 재생: ${target.take(100)} ($audioLabel, 무음=$silent, PCM실시간자막=$pcm)")
     }
 
     fun runLocalStt(uri: Uri) {
@@ -833,6 +874,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     fun playLastStream() {
         val info = _lastStreamInfo.value ?: return
         val playUrl = info.videoUrl ?: return
+        _audioTrackUrl.value = null
         _videoUrl.value = playUrl
         _mode.value = PlayerMode.LOCAL
     }
@@ -973,6 +1015,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         val target = WebUrlUtils.normalizeAddressInput(_urlInput.value)
         if (target.isEmpty()) return
         _detectedMediaUrl.value = null
+        _detectedAudioUrl.value = null
         // http/https + WebView 내부 URL(about:/data:/blob:)만 직접 로드한다.
         // intent:// · market:// · tel: · mailto: 등은 스킴 필터가 처리하므로 여기서는 막는다.
         if (!WebUrlUtils.isHttpUrl(target) && !WebUrlUtils.isInternalUrl(target)) {
@@ -986,10 +1029,15 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun onWebViewUrlChanged(url: String) {
+        val prev = _currentUrl.value
         _currentUrl.value = url
         _urlInput.value = url
-        // 다른 페이지로 이동하면 이전 페이지에서 감지된 미디어 스트림 안내는 지운다.
-        if (_detectedMediaUrl.value != null) _detectedMediaUrl.value = null
+        // 다른 페이지로 이동했을 때만(onPageStarted 등) 이전 페이지에서 감지된 미디어 스트림
+        // (비디오·분리 오디오) 안내를 지운다. 같은 URL 의 onPageFinished/히스토리 콜백에서는 유지.
+        if (prev != url) {
+            if (_detectedMediaUrl.value != null) _detectedMediaUrl.value = null
+            if (_detectedAudioUrl.value != null) _detectedAudioUrl.value = null
+        }
     }
 
     fun onAudioChunk(samples: FloatArray) {
