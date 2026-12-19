@@ -9,6 +9,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
@@ -29,15 +30,25 @@ import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.*
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -156,8 +167,19 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
         }
     }
 
-    Column(modifier = Modifier.fillMaxSize()) {
+    val liveDotAlpha = rememberLiveDotAlpha()
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Brush.verticalGradient(listOf(SPalette.BgDeep, SPalette.BgMid, SPalette.BgDeep)))
+    ) {
         TopAppBar(
+            colors = TopAppBarDefaults.topAppBarColors(
+                containerColor = Color(0xE60B1226),
+                titleContentColor = SPalette.TextPrimary,
+                navigationIconContentColor = SPalette.TextSecondary,
+                actionIconContentColor = SPalette.TextSecondary
+            ),
             title = {
                 Text(
                     when {
@@ -313,169 +335,236 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
             }
         }
 
-        // ===== 외부 브라우저/앱 실시간 자막 바로 시작 (원탭 카드) =====
-        Card(
-            colors = CardDefaults.cardColors(
-                containerColor = MaterialTheme.colorScheme.primaryContainer
-            ),
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp)
+        // ===== 외부 브라우저/앱 실시간 자막 바로 시작 (그라디언트 히어로 패널) =====
+        SPlayerPanel(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+            shape = RoundedCornerShape(22.dp),
+            gradient = SPalette.HeroGradient,
+            borderColors = listOf(Color(0x66A5B4FC), Color(0x2638BDF8)),
+            elevation = 14.dp,
+            spotColor = SPalette.Indigo,
+            contentPadding = PaddingValues(16.dp)
         ) {
-            Column(modifier = Modifier.padding(12.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
                 Text(
                     "🌐 외부 브라우저/앱 실시간 자막",
                     style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = SPalette.TextPrimary,
+                    maxLines = 2,
+                    modifier = Modifier.weight(1f)
                 )
-                Text(
-                    "크롬·유튜브·OTT 등을 켜 둔 채 버튼 한 번만 누르면 다른 앱 위에 실시간 번역 자막을 띄웁니다.",
-                    style = MaterialTheme.typography.bodySmall
-                )
-                Spacer(Modifier.height(6.dp))
-
-                Text(
-                    "인식 언어",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    listOf(
-                        SttSourceLang.AUTO,
-                        SttSourceLang.ENGLISH,
-                        SttSourceLang.CHINESE,
-                        SttSourceLang.JAPANESE
-                    ).forEach { lang ->
-                        FilterChip(
-                            selected = sourceLang == lang,
-                            onClick = { vm.setSourceLang(lang) },
-                            label = {
-                                Text(
-                                    lang.displayName.replace(" 감지", ""),
-                                    fontSize = 11.sp
-                                )
-                            },
-                            modifier = Modifier.height(32.dp)
-                        )
-                    }
-                }
-
-                Text(
-                    "배속 보정 — 외부 영상 배속을 1.0x로 되돌림",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    SpeedCorrection.PRESETS.forEach { preset ->
-                        val selected = kotlin.math.abs(speedCorrection - preset) < 0.01f
-                        FilterChip(
-                            selected = selected,
-                            onClick = { vm.setSpeedCorrection(preset) },
-                            label = {
-                                Text(
-                                    if (preset <= 1.0f) "1.0x" else "${SpeedCorrection.label(preset)} 보정",
-                                    fontSize = 11.sp
-                                )
-                            },
-                            modifier = Modifier.height(32.dp)
-                        )
-                    }
-                }
-
-                Spacer(Modifier.height(8.dp))
-                Button(
-                    onClick = { beginExternalLive() },
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text(
-                        if (externalLiveOn) "● 외부 실시간 자막 실행 중 · 다시 시작"
-                        else "▶ 외부 브라우저/앱 실시간 자막 바로 시작",
-                        fontWeight = FontWeight.Bold
+                if (externalLiveOn) {
+                    GlassBadge(
+                        text = "LIVE",
+                        tint = SPalette.LiveGreen,
+                        dotColor = SPalette.LiveGreen,
+                        dotAlpha = liveDotAlpha,
+                        background = Color(0x4D052E22),
+                        borderColor = Color(0x6634D399),
+                        fontSize = 11
+                    )
+                } else {
+                    GlassBadge(
+                        text = "대기",
+                        tint = SPalette.TextTertiary,
+                        background = Color(0x33000000),
+                        borderColor = Color(0x33A5B4FC),
+                        fontSize = 10
                     )
                 }
-                if (externalLiveOn) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            "● 실행 중 · 언어 ${sourceLang.displayName} · 보정 ${SpeedCorrection.buttonLabel(speedCorrection)}",
-                            fontSize = 11.sp,
-                            modifier = Modifier.weight(1f)
-                        )
-                        TextButton(onClick = { vm.stopCapture() }) {
-                            Text("중지", fontSize = 11.sp)
-                        }
-                    }
+            }
+            Spacer(Modifier.height(4.dp))
+            Text(
+                "크롬·유튜브·OTT 등을 켜 둔 채 버튼 한 번만 누르면 다른 앱 위에 실시간 번역 자막을 띄웁니다.",
+                style = MaterialTheme.typography.bodySmall,
+                color = SPalette.TextSecondary
+            )
+
+            if (externalLiveOn) {
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    GlassBadge(
+                        text = "🌐 ${sourceLang.displayName}",
+                        tint = Color(0xFFE0F2FE),
+                        background = Color(0x4020A6D6),
+                        borderColor = Color(0x5538BDF8),
+                        fontSize = 11
+                    )
+                    val speedText = UiStyle.correctionCapsuleText(speedCorrection)
+                    val speedActive = SpeedCorrection.isActive(speedCorrection)
+                    GlassBadge(
+                        text = "⚡ $speedText",
+                        tint = if (speedActive) Color(0xFFFDE68A) else SPalette.TextSecondary,
+                        background = if (speedActive) Color(0x40F59E0B) else Color(0x33000000),
+                        borderColor = if (speedActive) Color(0x66FBBF24) else Color(0x33A5B4FC),
+                        fontSize = 11
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(10.dp))
+            PanelSectionLabel("인식 언어")
+            Spacer(Modifier.height(4.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                listOf(
+                    SttSourceLang.AUTO,
+                    SttSourceLang.ENGLISH,
+                    SttSourceLang.CHINESE,
+                    SttSourceLang.JAPANESE
+                ).forEach { lang ->
+                    GlassSelectChip(
+                        selected = sourceLang == lang,
+                        onClick = { vm.setSourceLang(lang) },
+                        label = lang.displayName.replace(" 감지", ""),
+                        fontSize = 11
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(8.dp))
+            PanelSectionLabel("배속 보정 — 외부 영상 배속을 1.0x로 되돌림")
+            Spacer(Modifier.height(4.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                SpeedCorrection.PRESETS.forEach { preset ->
+                    val selected = kotlin.math.abs(speedCorrection - preset) < 0.01f
+                    GlassSelectChip(
+                        selected = selected,
+                        onClick = { vm.setSpeedCorrection(preset) },
+                        label = if (preset <= 1.0f) "1.0x" else "${SpeedCorrection.label(preset)} 보정",
+                        fontSize = 11
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(12.dp))
+            GradientPillButton(
+                text = if (externalLiveOn) "● 외부 실시간 자막 실행 중 · 다시 시작"
+                else "▶ 외부 브라우저/앱 실시간 자막 바로 시작",
+                onClick = { beginExternalLive() },
+                modifier = Modifier.fillMaxWidth(),
+                fontSize = 13,
+                height = 48.dp
+            )
+            if (externalLiveOn) {
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        "● 실행 중 · 자막 창이 다른 앱 위에 떠 있습니다",
+                        fontSize = 11.sp,
+                        color = SPalette.TextSecondary,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    GhostPillButton(
+                        text = "중지",
+                        onClick = { vm.stopCapture() },
+                        tint = Color(0xFFFCA5A5),
+                        height = 30.dp,
+                        fontSize = 11
+                    )
                 }
             }
         }
 
         // ===== 모델 저장 폴더 미지정 안내 =====
         if (!modelFolderReady) {
-            Card(
-                colors = CardDefaults.cardColors(
-                    containerColor = MaterialTheme.colorScheme.tertiaryContainer
-                ),
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)
+            SPlayerPanel(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+                gradient = listOf(Color(0xFF2A2113), Color(0xFF14100B)),
+                borderColors = listOf(Color(0x66FBBF24), Color(0x1FFBBF24)),
+                elevation = 8.dp,
+                spotColor = SPalette.Amber
             ) {
-                Column(modifier = Modifier.padding(12.dp)) {
-                    Text("모델 저장 폴더를 선택하세요", style = MaterialTheme.typography.bodyMedium)
-                    Text(
-                        "Download/SPlayer 폴더 권장 (PC에서 접근 가능)",
-                        style = MaterialTheme.typography.bodySmall
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(onClick = { folderPicker.launch(null) }) {
-                            Text("📂 폴더 선택")
-                        }
-                    }
-                }
+                Text(
+                    "모델 저장 폴더를 선택하세요",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = SPalette.TextPrimary
+                )
+                Text(
+                    "Download/SPlayer 폴더 권장 (PC에서 접근 가능)",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = SPalette.TextSecondary
+                )
+                Spacer(Modifier.height(8.dp))
+                GradientPillButton(
+                    text = "📂 폴더 선택",
+                    onClick = { folderPicker.launch(null) },
+                    height = 40.dp,
+                    fontSize = 12
+                )
             }
         }
 
         // ===== Whisper 모델 미설치 배너 (클라우드는 스킵) =====
         if (!whisperModel.model.isCloud && modelFolderReady && !whisperModel.installed) {
-            Card(
-                colors = CardDefaults.cardColors(
-                    containerColor = MaterialTheme.colorScheme.primaryContainer
-                ),
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)
+            SPlayerPanel(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+                contentPadding = PaddingValues(13.dp)
             ) {
-                Column(modifier = Modifier.padding(12.dp)) {
-                    Text(
-                        "Whisper ${whisperModel.model.displayName} 모델 (${whisperModel.model.sizeMb}MB)",
-                        style = MaterialTheme.typography.bodyMedium
+                Text(
+                    "Whisper ${whisperModel.model.displayName} 모델 (${whisperModel.model.sizeMb}MB)",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = SPalette.TextPrimary
+                )
+                Text(
+                    whisperModel.model.description + if (whisperModel.model.recommended) " ⭐ 권장" else "",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = SPalette.TextSecondary
+                )
+                Text(
+                    "저장 위치: $modelFolderName",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = SPalette.TextTertiary
+                )
+                Spacer(Modifier.height(8.dp))
+                if (whisperModel.downloading) {
+                    LinearProgressIndicator(
+                        progress = { whisperModel.progress },
+                        modifier = Modifier.fillMaxWidth(),
+                        color = SPalette.IndigoLight,
+                        trackColor = Color(0x333B4A78)
                     )
-                    Text(
-                        whisperModel.model.description + if (whisperModel.model.recommended) " ⭐ 권장" else "",
-                        style = MaterialTheme.typography.bodySmall
-                    )
-                    Text(
-                        "저장 위치: $modelFolderName",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    if (whisperModel.downloading) {
-                        LinearProgressIndicator(
-                            progress = { whisperModel.progress },
-                            modifier = Modifier.fillMaxWidth()
+                    Spacer(Modifier.height(4.dp))
+                    Text("다운로드 ${(whisperModel.progress * 100).toInt()}%", color = SPalette.TextSecondary, fontSize = 11.sp)
+                } else {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        GradientPillButton(
+                            text = "다운로드",
+                            onClick = { vm.downloadWhisperModel() },
+                            height = 38.dp,
+                            fontSize = 12
                         )
-                        Spacer(Modifier.height(4.dp))
-                        Text("다운로드 ${(whisperModel.progress * 100).toInt()}%")
-                    } else {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Button(onClick = { vm.downloadWhisperModel() }) { Text("다운로드") }
-                            TextButton(onClick = { folderPicker.launch(null) }) { Text("폴더 변경") }
-                            whisperModel.error?.let {
-                                Text(it, color = MaterialTheme.colorScheme.error)
-                            }
+                        GhostPillButton(
+                            text = "폴더 변경",
+                            onClick = { folderPicker.launch(null) },
+                            height = 34.dp,
+                            fontSize = 11
+                        )
+                        whisperModel.error?.let {
+                            Text(it, color = Color(0xFFFCA5A5), fontSize = 10.sp)
                         }
                     }
                 }
@@ -485,76 +574,75 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
         // ===== WebView 에서 감지된 미디어 스트림(.m3u8 / .mp4) → 앱 내 플레이어(무음 자막 포함) 원탭 전환 =====
         if (mode == PlayerMode.WEBVIEW && detectedMediaUrl != null) {
             val mediaUrl = detectedMediaUrl!!
-            Card(
-                colors = CardDefaults.cardColors(
-                    containerColor = MaterialTheme.colorScheme.tertiaryContainer
-                ),
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)
+            SPlayerPanel(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+                gradient = listOf(Color(0xFF112A3A), Color(0xFF0A1224)),
+                borderColors = listOf(Color(0x6638BDF8), Color(0x1F38BDF8)),
+                elevation = 10.dp,
+                spotColor = SPalette.Sky,
+                contentPadding = PaddingValues(13.dp)
             ) {
-                Column(modifier = Modifier.padding(10.dp)) {
-                    Text(
-                        "🎬 미디어 스트림 감지 — 앱 플레이어로 바로 보기",
-                        fontWeight = FontWeight.Bold,
-                        style = MaterialTheme.typography.bodyMedium
-                    )
-                    Text(
-                        mediaUrl,
-                        fontSize = 10.sp,
-                        maxLines = 1,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Spacer(Modifier.height(6.dp))
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Button(
-                            onClick = { vm.playMediaInApp(mediaUrl, silent = true) },
-                            modifier = Modifier.height(36.dp)
-                        ) {
-                            Text("🔇 무음 자막으로 보기", fontSize = 11.sp)
-                        }
-                        OutlinedButton(
-                            onClick = { vm.playMediaInApp(mediaUrl, silent = false) },
-                            modifier = Modifier.height(36.dp)
-                        ) {
-                            Text("▶ 앱 플레이어로 보기", fontSize = 11.sp)
-                        }
-                    }
-                }
+                Text(
+                    "🎬 미디어 스트림 감지 — 앱 플레이어로 바로 보기",
+                    fontWeight = FontWeight.Bold,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = SPalette.TextPrimary
+                )
+                Text(
+                    mediaUrl,
+                    fontSize = 10.sp,
+                    maxLines = 1,
+                    color = SPalette.TextTertiary
+                )
+                Spacer(Modifier.height(8.dp))
+                GradientPillButton(
+                    text = "🔇 무음 자막으로 보기",
+                    onClick = { vm.playMediaInApp(mediaUrl, silent = true) },
+                    modifier = Modifier.fillMaxWidth(),
+                    height = 38.dp,
+                    fontSize = 12
+                )
+                Spacer(Modifier.height(6.dp))
+                GhostPillButton(
+                    text = "▶ 앱 플레이어로 보기",
+                    onClick = { vm.playMediaInApp(mediaUrl, silent = false) },
+                    modifier = Modifier.fillMaxWidth(),
+                    height = 36.dp,
+                    fontSize = 12
+                )
             }
         }
 
         // 웹에서 영상 발견됐지만 재생 안 됨 안내
         if (mode == PlayerMode.WEBVIEW && videoFound && !sttState.running) {
-            Card(
-                colors = CardDefaults.cardColors(
-                    containerColor = MaterialTheme.colorScheme.secondaryContainer
-                ),
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)
+            SPlayerPanel(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+                contentPadding = PaddingValues(12.dp)
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(12.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        "영상을 재생하면 자막이 시작됩니다",
-                        style = MaterialTheme.typography.bodySmall,
-                        modifier = Modifier.weight(1f)
-                    )
-                }
+                Text(
+                    "영상을 재생하면 자막이 시작됩니다",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = SPalette.TextSecondary,
+                    modifier = Modifier.fillMaxWidth()
+                )
             }
         }
 
         // STT 진행률 (실행 중)
         AnimatedVisibility(visible = sttState.running) {
-            Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)) {
+            Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp)) {
                 LinearProgressIndicator(
                     progress = { sttState.percent / 100f },
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(50)),
+                    color = SPalette.IndigoLight,
+                    trackColor = Color(0x333B4A78)
                 )
                 Spacer(Modifier.height(4.dp))
-                Text("[${sttState.stage}] ${sttState.message}", fontSize = 11.sp)
+                Text(
+                    "[${sttState.stage}] ${sttState.message}",
+                    fontSize = 11.sp,
+                    color = SPalette.TextSecondary
+                )
             }
         }
 
@@ -564,6 +652,18 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                 value = urlInput,
                 onValueChange = { vm.onUrlInputChange(it) },
                 singleLine = true,
+                shape = RoundedCornerShape(16.dp),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedTextColor = SPalette.TextPrimary,
+                    unfocusedTextColor = SPalette.TextPrimary,
+                    focusedContainerColor = Color(0xB3101A36),
+                    unfocusedContainerColor = Color(0xB3101A36),
+                    focusedBorderColor = SPalette.IndigoLight,
+                    unfocusedBorderColor = Color(0x553B4A78),
+                    cursorColor = SPalette.IndigoLight,
+                    focusedPlaceholderColor = SPalette.TextTertiary,
+                    unfocusedPlaceholderColor = SPalette.TextTertiary
+                ),
                 placeholder = { Text("URL 또는 검색어") },
                 keyboardOptions = KeyboardOptions(
                     keyboardType = KeyboardType.Uri,
@@ -580,103 +680,106 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Text("%.2fx".format(speed), style = MaterialTheme.typography.labelMedium)
+            Text("%.2fx".format(speed), style = MaterialTheme.typography.labelMedium, color = SPalette.TextSecondary)
             Slider(
                 value = speed,
                 onValueChange = { vm.setSpeed(it) },
                 valueRange = 0.25f..4.0f,
                 steps = 14,
+                colors = SliderDefaults.colors(
+                    thumbColor = SPalette.IndigoLight,
+                    activeTrackColor = SPalette.Indigo,
+                    inactiveTrackColor = Color(0x333B4A78)
+                ),
                 modifier = Modifier.weight(1f)
             )
-            Text("4x", style = MaterialTheme.typography.labelMedium)
+            Text("4x", style = MaterialTheme.typography.labelMedium, color = SPalette.TextSecondary)
         }
 
         // ===== 자막 컨트롤 (플레이어 모드일 때만) =====
         if (mode == PlayerMode.LOCAL) {
-            Card(
+            SPlayerPanel(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 8.dp, vertical = 2.dp),
-                colors = CardDefaults.cardColors(
-                    containerColor = MaterialTheme.colorScheme.surfaceVariant
-                )
+                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                contentPadding = PaddingValues(10.dp),
+                elevation = 8.dp
             ) {
-                Column(modifier = Modifier.padding(6.dp)) {
-                    // 자막 크기 슬라이더
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text("자막", fontSize = 11.sp, modifier = Modifier.width(28.dp))
-                        Slider(
-                            value = subtitleSize,
-                            onValueChange = { vm.setSubtitleSize(it) },
-                            valueRange = 0.03f..0.12f,
-                            modifier = Modifier.weight(1f).height(28.dp)
-                        )
-                        Text("크기", fontSize = 9.sp, modifier = Modifier.padding(start = 4.dp))
-                    }
+                // 자막 크기 슬라이더
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("자막", fontSize = 11.sp, color = SPalette.TextSecondary, modifier = Modifier.width(28.dp))
+                    Slider(
+                        value = subtitleSize,
+                        onValueChange = { vm.setSubtitleSize(it) },
+                        valueRange = 0.03f..0.12f,
+                        colors = SliderDefaults.colors(
+                            thumbColor = SPalette.IndigoLight,
+                            activeTrackColor = SPalette.Indigo,
+                            inactiveTrackColor = Color(0x333B4A78)
+                        ),
+                        modifier = Modifier.weight(1f).height(28.dp)
+                    )
+                    Text("크기", fontSize = 9.sp, color = SPalette.TextTertiary, modifier = Modifier.padding(start = 4.dp))
+                }
 
-                    // 자막 ON/OFF + 배속 프리셋
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        // 자막 토글
-                        FilterChip(
-                            selected = subtitleEnabled,
-                            onClick = { vm.toggleSubtitle() },
-                            label = { Text(if (subtitleEnabled) "자막 ON" else "자막 OFF", fontSize = 10.sp) }
-                        )
-                        Spacer(Modifier.width(8.dp))
+                // 자막 ON/OFF + 배속 프리셋
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    // 자막 토글
+                    GlassSelectChip(
+                        selected = subtitleEnabled,
+                        onClick = { vm.toggleSubtitle() },
+                        label = if (subtitleEnabled) "자막 ON" else "자막 OFF",
+                        fontSize = 10,
+                        height = 30.dp
+                    )
+                    Spacer(Modifier.width(6.dp))
 
-                        // 배속 프리셋
+                    // 배속 프리셋 (가로 스크롤로 잘림 방지)
+                    Row(
+                        modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
                         listOf(0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f).forEach { preset ->
                             val selected = kotlin.math.abs(speed - preset) < 0.05f
-                            Box(
-                                modifier = Modifier
-                                    .padding(horizontal = 2.dp)
-                                    .background(
-                                        if (selected) MaterialTheme.colorScheme.primary
-                                        else MaterialTheme.colorScheme.surface,
-                                        RoundedCornerShape(4.dp)
-                                    )
-                                    .clickable { vm.setSpeed(preset) }
-                                    .padding(horizontal = 6.dp, vertical = 3.dp)
-                            ) {
-                                Text(
-                                    "${preset}x",
-                                    fontSize = 10.sp,
-                                    color = if (selected) Color.White else MaterialTheme.colorScheme.onSurface
-                                )
-                            }
+                            GlassSelectChip(
+                                selected = selected,
+                                onClick = { vm.setSpeed(preset) },
+                                label = "${preset}x",
+                                fontSize = 10,
+                                height = 28.dp
+                            )
                         }
                     }
+                }
 
-                    // 무음 자막 모드: 스피커 소리(플레이어 볼륨)만 끄고 스트림 원음 STT 자막 표시
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        FilterChip(
-                            selected = silentSubtitleMode,
-                            onClick = { vm.toggleSilentSubtitleMode() },
-                            label = {
-                                Text(
-                                    if (silentSubtitleMode) "🔇 무음 자막 모드 ON" else "🔇 무음 자막 모드",
-                                    fontSize = 10.sp
-                                )
-                            },
-                            modifier = Modifier.height(30.dp)
-                        )
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            if (silentSubtitleMode) "스피커 소리 끄고 자막만 표시 (볼륨 0 OK)"
-                            else "볼륨 0에서도 스트림 자막 보기",
-                            fontSize = 9.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
+                Spacer(Modifier.height(6.dp))
+                // 무음 자막 모드: 스피커 소리(플레이어 볼륨)만 끄고 스트림 원음 STT 자막 표시
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    GlassSelectChip(
+                        selected = silentSubtitleMode,
+                        onClick = { vm.toggleSilentSubtitleMode() },
+                        label = if (silentSubtitleMode) "🔇 무음 자막 모드 ON" else "🔇 무음 자막 모드",
+                        fontSize = 10,
+                        height = 30.dp
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        if (silentSubtitleMode) "스피커 소리 끄고 자막만 표시 (볼륨 0 OK)"
+                        else "볼륨 0에서도 스트림 자막 보기",
+                        fontSize = 9.sp,
+                        color = SPalette.TextTertiary,
+                        modifier = Modifier.weight(1f)
+                    )
                 }
             }
         }
@@ -713,7 +816,7 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
         Box(modifier = Modifier.weight(1f)) {
             if (sttPanelOpen) {
                 // STT 결과 패널
-                Column(modifier = Modifier.fillMaxSize().background(Color(0xFF111111))) {
+                Column(modifier = Modifier.fillMaxSize().background(Color(0xFF0B1126))) {
                     Row(
                         modifier = Modifier.fillMaxWidth().padding(8.dp),
                         verticalAlignment = Alignment.CenterVertically
@@ -853,47 +956,40 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                         modifier = Modifier.fillMaxSize()
                     )
                 }
-                if (mode == PlayerMode.LOCAL && silentSubtitleMode) {
-                    Box(
-                        modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
-                        contentAlignment = Alignment.TopCenter
-                    ) {
-                        Text(
-                            "🔇 무음 자막 모드 · 소리 꺼짐 (기기 볼륨 0 OK)",
-                            color = Color.White,
-                            fontSize = 11.sp,
-                            modifier = Modifier
-                                .background(Color(0xAA000000), RoundedCornerShape(6.dp))
-                                .padding(horizontal = 8.dp, vertical = 3.dp)
-                        )
-                    }
-                }
                 SubtitleOverlay(cue = subtitle)
 
                 // ===== 라이브 자막 오버레이 (재생 중 실시간 자막) =====
                 if (subtitleEnabled && currentLiveCue != null) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(horizontal = 16.dp, vertical = 32.dp),
-                        contentAlignment = Alignment.BottomCenter
-                    ) {
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        // 하단 그라디언트 스크림 (아래로 갈수록 어두워짐)
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .fillMaxWidth()
+                                .fillMaxHeight(0.45f)
+                                .background(rememberScrimBrush())
+                        )
                         Text(
                             text = currentLiveCue.translated.ifBlank { currentLiveCue.original },
                             color = Color.White,
                             fontSize = (subtitleSize * 400).sp,
-                            fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
-                            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                            style = androidx.compose.ui.text.TextStyle(
-                                shadow = androidx.compose.ui.graphics.Shadow(
+                            fontWeight = FontWeight.Bold,
+                            textAlign = TextAlign.Center,
+                            style = TextStyle(
+                                shadow = Shadow(
                                     color = Color.Black,
-                                    offset = androidx.compose.ui.geometry.Offset(1f, 1f),
-                                    blurRadius = 4f
+                                    offset = Offset(0f, 2f),
+                                    blurRadius = 8f
                                 )
                             ),
                             modifier = Modifier
-                                .background(Color(0xCC000000), androidx.compose.foundation.shape.RoundedCornerShape(8.dp))
-                                .padding(horizontal = 12.dp, vertical = 8.dp)
+                                .align(Alignment.BottomCenter)
+                                .padding(horizontal = 16.dp, vertical = 28.dp)
+                                .shadow(8.dp, RoundedCornerShape(14.dp), clip = false, ambientColor = Color.Black, spotColor = Color.Black)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(Brush.verticalGradient(listOf(Color(0xCC0B1126), Color(0xE6000000))))
+                                .border(1.dp, Color(0x33FFFFFF), RoundedCornerShape(14.dp))
+                                .padding(horizontal = 14.dp, vertical = 8.dp)
                         )
                     }
                 }
@@ -902,19 +998,18 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
 
         // STT 미니바
         if ((sttState.running || sttState.segments.isNotEmpty()) && !sttPanelOpen) {
-            Card(
-                colors = CardDefaults.cardColors(
-                    containerColor = MaterialTheme.colorScheme.primaryContainer
-                ),
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp)
+            SPlayerPanel(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 4.dp),
+                contentPadding = PaddingValues(10.dp),
+                elevation = 8.dp
             ) {
                 Row(
-                    modifier = Modifier.fillMaxWidth().padding(8.dp),
+                    modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text("[${sttState.stage}]", fontSize = 11.sp)
+                            Text("[${sttState.stage}]", fontSize = 11.sp, color = SPalette.TextSecondary)
                             sttState.engine?.let { eng ->
                                 Spacer(Modifier.width(4.dp))
                                 val label = when (eng) {
@@ -927,29 +1022,37 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                                 val c = when (eng) {
                                     "textra" -> Color(0xFF7CB9E8)
                                     "google" -> Color(0xFFF4B400)
-                                    else -> Color.Gray
+                                    else -> Color(0xFFA8B6D4)
                                 }
                                 Box(
                                     modifier = Modifier
-                                        .background(c.copy(alpha = 0.3f), RoundedCornerShape(3.dp))
-                                        .padding(horizontal = 4.dp, vertical = 1.dp)
+                                        .clip(RoundedCornerShape(50))
+                                        .background(c.copy(alpha = 0.25f))
+                                        .padding(horizontal = 6.dp, vertical = 1.dp)
                                 ) {
                                     Text(label, color = Color.White, fontSize = 9.sp)
                                 }
                             }
                             Spacer(Modifier.width(4.dp))
-                            Text(sttState.message, fontSize = 11.sp)
+                            Text(sttState.message, fontSize = 11.sp, color = SPalette.TextPrimary, maxLines = 1)
                         }
                         if (sttState.running) {
+                            Spacer(Modifier.height(4.dp))
                             LinearProgressIndicator(
                                 progress = { sttState.percent / 100f },
-                                modifier = Modifier.fillMaxWidth()
+                                modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(50)),
+                                color = SPalette.IndigoLight,
+                                trackColor = Color(0x333B4A78)
                             )
                         }
                     }
-                    TextButton(onClick = { sttPanelOpen = true }) {
-                        Text("보기", fontSize = 11.sp)
-                    }
+                    Spacer(Modifier.width(8.dp))
+                    GhostPillButton(
+                        text = "보기",
+                        onClick = { sttPanelOpen = true },
+                        height = 30.dp,
+                        fontSize = 11
+                    )
                 }
             }
         }
@@ -957,7 +1060,7 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
         // 로그 패널
         if (logPanelOpen) {
             Column(
-                modifier = Modifier.fillMaxWidth().height(200.dp).background(Color(0xEE111111))
+                modifier = Modifier.fillMaxWidth().height(200.dp).background(Color(0xF20B1126))
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),

@@ -21,6 +21,7 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
+import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -125,9 +126,13 @@ class FloatingSubtitleService : Service() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var windowManager: WindowManager? = null
     private var rootView: LinearLayout? = null
+    private var windowRootView: FrameLayout? = null
     private var params: WindowManager.LayoutParams? = null
 
     private var headerBar: LinearLayout? = null
+    private var titleView: TextView? = null
+    private var controlsScroll: HorizontalScrollView? = null
+    private var slimToggleBtn: TextView? = null
     private var originalTextView: TextView? = null
     private var translatedTextView: TextView? = null
     private var nextPreviewTextView: TextView? = null
@@ -142,6 +147,8 @@ class FloatingSubtitleService : Service() {
     private var bgAlpha: Int = 205 // 0~255
     private var displayMode: DisplayMode = DisplayMode.DUAL
     private var touchLocked: Boolean = false
+    // 컨트롤 헤더를 접어 자막만 깔끔하게 보는 슬림 모드 (SharedPreferences 저장)
+    private var slimMode: Boolean = false
     // 외부 브라우저/앱 배속 재생 역배속 보정 값 (1.0x ~ 4.0x)
     private var speedCorrection: Float = 1.0f
     private var idleWaiting: Boolean = false
@@ -190,6 +197,7 @@ class FloatingSubtitleService : Service() {
         } catch (_: Exception) { DisplayMode.DUAL }
         // 역배속 보정 값 복원 (같은 prefs 파일의 speed_correction 키, 전역 SpeedCorrection.current 에도 반영)
         speedCorrection = StretchPrefs.load(this)
+        slimMode = p.getBoolean("slim_mode", false)
     }
 
     private fun savePrefs() {
@@ -197,6 +205,7 @@ class FloatingSubtitleService : Service() {
             .putFloat("font_size", fontSizeSp)
             .putInt("bg_alpha", bgAlpha)
             .putString("display_mode", displayMode.name)
+            .putBoolean("slim_mode", slimMode)
             .apply()
     }
 
@@ -207,12 +216,23 @@ class FloatingSubtitleService : Service() {
             resources.displayMetrics
         ).roundToInt()
 
+    /** v0.8.4 고대비 다크 글래스: 딥 다크 세로 그라디언트 + 1dp 반투명 테두리. */
     private fun buildBackgroundDrawable(): GradientDrawable {
+        val colors = UiStyle.glassGradient(bgAlpha).toIntArray()
+        return GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, colors).apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(16).toFloat()
+            setStroke(dp(1), Color.argb(115, 165, 180, 252))
+        }
+    }
+
+    /** 반투명 캡슐 버튼 배경. */
+    private fun capsuleDrawable(fill: Int, stroke: Int, radiusDp: Int = 14): GradientDrawable {
         return GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
-            cornerRadius = dp(12).toFloat()
-            setColor(Color.argb(bgAlpha, 12, 12, 15))
-            setStroke(dp(1), Color.argb(120, 82, 82, 91))
+            cornerRadius = dp(radiusDp).toFloat()
+            setColor(fill)
+            setStroke(dp(1), stroke)
         }
     }
 
@@ -244,6 +264,8 @@ class FloatingSubtitleService : Service() {
             orientation = LinearLayout.VERTICAL
             background = buildBackgroundDrawable()
             setPadding(dp(14), dp(8), dp(14), dp(10))
+            // 입체 외곽 그림자 (windowRootView 의 여백 안에 그려진다)
+            elevation = dp(10).toFloat()
         }
 
         // === 상단 드래그 & 컨트롤 바 ===
@@ -253,13 +275,14 @@ class FloatingSubtitleService : Service() {
             setPadding(0, 0, 0, dp(4))
         }
 
-        val titleView = TextView(this).apply {
+        val title = TextView(this).apply {
             text = "S-Player 자막"
-            setTextColor(Color.rgb(161, 161, 170))
+            setTextColor(Color.rgb(165, 180, 252))
             textSize = 11f
             setTypeface(typeface, Typeface.BOLD)
             setPadding(0, 0, dp(4), 0)
         }
+        titleView = title
 
         // 컨트롤 줄: 버튼이 늘어나도 잘리지 않도록 가로 스크롤로 감싼다.
         val controls = LinearLayout(this).apply {
@@ -269,10 +292,11 @@ class FloatingSubtitleService : Service() {
 
         speedBadgeView = TextView(this).apply {
             text = ""
-            setTextColor(Color.rgb(56, 189, 248))
-            textSize = 11f
+            setTextColor(Color.rgb(125, 211, 252))
+            textSize = 10.5f
             visibility = View.GONE
-            setPadding(dp(6), 0, dp(6), 0)
+            setPadding(dp(7), dp(2), dp(7), dp(2))
+            background = capsuleDrawable(Color.argb(70, 56, 189, 248), Color.argb(150, 56, 189, 248))
         }
 
         // 배속 순환 버튼: 1.0x → 1.25x → 1.5x → 2.0x → 2.5x → 3.0x → 4.0x → 1.0x (SharedPreferences 저장 + 엔진/VM 즉시 반영)
@@ -323,16 +347,23 @@ class FloatingSubtitleService : Service() {
             stopSelf()
         }
 
+        // 슬림 모드 토글: 컨트롤 헤더를 접어 자막만 깔끔하게 본다. (상태 SharedPreferences 저장)
+        slimToggleBtn = makeControlButton(UiStyle.slimToggleLabel(slimMode)) {
+            slimMode = !slimMode
+            savePrefs()
+            applySlimMode()
+        }
+
         // 무음/대기 상태 표시(자막 내용은 유지, 헤더에만 조용히 표시)
         waitingView = TextView(this).apply {
             text = "소리 대기 중..."
-            setTextColor(Color.rgb(161, 161, 170))
+            setTextColor(Color.rgb(168, 182, 212))
             textSize = 10f
             visibility = if (idleWaiting) View.VISIBLE else View.GONE
             setPadding(dp(6), 0, dp(4), 0)
         }
 
-        header.addView(titleView)
+        header.addView(title)
         header.addView(waitingView)
         controls.addView(speedBadgeView)
         controls.addView(speedBtn)
@@ -342,23 +373,27 @@ class FloatingSubtitleService : Service() {
         controls.addView(opacityBtn)
         controls.addView(lockBtn)
         controls.addView(closeBtn)
-        val controlsScroll = HorizontalScrollView(this).apply {
+        val scroll = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
             addView(controls)
         }
+        controlsScroll = scroll
         header.addView(
-            controlsScroll,
+            scroll,
             LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         )
+        header.addView(slimToggleBtn)
         headerBar = header
         applySpeedButton()
+        applySlimMode()
 
         // === 자막 텍스트 영역 ===
+        // 원문: 한 톤 낮춘 보조 색상 + 옅은 그림자, 번역문: 순백 굵게 + 강한 그림자로 계층 구분
         originalTextView = TextView(this).apply {
             text = ""
-            setTextColor(Color.rgb(186, 230, 253))
+            setTextColor(UiStyle.floatingOriginalColor())
             gravity = Gravity.CENTER
-            setShadowLayer(4f, 1f, 1f, Color.BLACK)
+            setShadowLayer(5f, 0f, 1f, Color.BLACK)
             visibility = View.GONE
         }
 
@@ -367,18 +402,19 @@ class FloatingSubtitleService : Service() {
             setTextColor(Color.WHITE)
             setTypeface(typeface, Typeface.BOLD)
             gravity = Gravity.CENTER
-            setShadowLayer(5f, 1f, 1f, Color.BLACK)
+            setShadowLayer(8f, 0f, 2f, Color.BLACK)
             setLineSpacing(dp(2).toFloat(), 1f)
         }
 
         nextPreviewTextView = TextView(this).apply {
             text = ""
-            setTextColor(Color.rgb(161, 161, 170))
+            setTextColor(UiStyle.floatingPreviewColor())
             textSize = 11f
             gravity = Gravity.CENTER
             maxLines = 1
             visibility = View.GONE
             setPadding(0, dp(3), 0, 0)
+            setShadowLayer(4f, 0f, 1f, Color.BLACK)
         }
 
         applyFontSizes()
@@ -392,8 +428,20 @@ class FloatingSubtitleService : Service() {
         attachDragListener(container)
 
         rootView = container
+        // 그림자가 창 경계에서 잘리지 않도록 여백을 둔 래퍼를 창에 추가한다.
+        val windowRoot = FrameLayout(this).apply {
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            addView(
+                container,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT
+                )
+            )
+        }
+        windowRootView = windowRoot
         try {
-            windowManager?.addView(container, params)
+            windowManager?.addView(windowRoot, params)
         } catch (e: Exception) {
             LogBus.log(TAG, "addView 실패: ${e.message}")
             stopSelf()
@@ -410,33 +458,47 @@ class FloatingSubtitleService : Service() {
     /** 헤더의 상태 표시만 바꾼다. 자막 텍스트/창 불투명도/가시성은 건드리지 않는다. */
     private fun applyIdle(waiting: Boolean) {
         idleWaiting = waiting
-        waitingView?.visibility = if (waiting) View.VISIBLE else View.GONE
+        waitingView?.visibility = if (waiting && !slimMode) View.VISIBLE else View.GONE
+    }
+
+    /** 슬림 모드: 컨트롤 헤더(제목·버튼 줄)를 접고 우측 토글 버튼만 남긴다. */
+    private fun applySlimMode() {
+        slimToggleBtn?.text = UiStyle.slimToggleLabel(slimMode)
+        titleView?.visibility = if (slimMode) View.GONE else View.VISIBLE
+        controlsScroll?.visibility = if (slimMode) View.GONE else View.VISIBLE
+        waitingView?.visibility = if (!slimMode && idleWaiting) View.VISIBLE else View.GONE
+        headerBar?.gravity = if (slimMode) Gravity.END or Gravity.CENTER_VERTICAL else Gravity.CENTER_VERTICAL
+        headerBar?.setPadding(0, 0, 0, if (slimMode) 0 else dp(4))
+        headerBar?.requestLayout()
     }
 
     private fun applySpeedButton() {
         val btn = speedBtn ?: return
         val active = SpeedCorrection.isActive(speedCorrection)
         btn.text = SpeedCorrection.buttonLabel(speedCorrection)
-        btn.setTextColor(if (active) Color.rgb(251, 191, 36) else Color.rgb(228, 228, 231))
+        btn.setTextColor(if (active) Color.rgb(253, 224, 71) else Color.rgb(226, 232, 240))
         btn.setTypeface(Typeface.DEFAULT, if (active) Typeface.BOLD else Typeface.NORMAL)
-        if (active) {
-            btn.background = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(6).toFloat()
-                setColor(Color.argb(70, 251, 191, 36))
-                setStroke(dp(1), Color.argb(190, 251, 191, 36))
-            }
+        btn.background = if (active) {
+            capsuleDrawable(Color.argb(80, 251, 191, 36), Color.argb(200, 251, 191, 36))
         } else {
-            btn.background = null
+            capsuleDrawable(Color.argb(56, 255, 255, 255), Color.argb(90, 165, 180, 252))
         }
     }
 
+    /** 통일된 반투명 캡슐 버튼. */
     private fun makeControlButton(label: String, onClick: () -> Unit): TextView {
         return TextView(this).apply {
             text = label
-            setTextColor(Color.rgb(228, 228, 231))
-            textSize = 12f
-            setPadding(dp(8), dp(4), dp(8), dp(4))
+            setTextColor(Color.rgb(226, 232, 240))
+            textSize = 11.5f
+            setTypeface(Typeface.DEFAULT, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            setPadding(dp(9), dp(5), dp(9), dp(5))
+            background = capsuleDrawable(Color.argb(56, 255, 255, 255), Color.argb(90, 165, 180, 252))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { marginStart = dp(4) }
             setOnClickListener { onClick() }
         }
     }
@@ -469,7 +531,7 @@ class FloatingSubtitleService : Service() {
     private fun setTouchLocked(locked: Boolean) {
         touchLocked = locked
         val lp = params ?: return
-        val root = rootView ?: return
+        val root = windowRootView ?: rootView ?: return
         lp.flags = if (locked) {
             lp.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
         } else {
@@ -507,7 +569,7 @@ class FloatingSubtitleService : Service() {
                     // Gravity.BOTTOM 이므로 Y는 반대 방향
                     lp.y = (initY - (event.rawY - startRawY).roundToInt()).coerceAtLeast(dp(8))
                     try {
-                        windowManager?.updateViewLayout(rootView, lp)
+                        windowManager?.updateViewLayout(windowRootView ?: rootView, lp)
                     } catch (_: Exception) {}
                     true
                 }
@@ -524,9 +586,7 @@ class FloatingSubtitleService : Service() {
                 if (orig.isBlank() && trans.isBlank()) return@post
                 originalTextView?.text = if (orig.isNotBlank() && (orig != trans || displayMode == DisplayMode.ORIGINAL_ONLY)) orig else ""
                 translatedTextView?.text = trans
-                translatedTextView?.setTextColor(
-                    if (cue.isFinal) Color.WHITE else Color.rgb(212, 212, 216)
-                )
+                translatedTextView?.setTextColor(UiStyle.floatingTranslatedColor(cue.isFinal))
                 // 새 자막이 들어왔으니 대기 표시는 즉시 해제
                 applyIdle(false)
 
@@ -558,9 +618,10 @@ class FloatingSubtitleService : Service() {
         waitingView = null
         mainHandler.removeCallbacksAndMessages(null)
         try {
-            rootView?.let { windowManager?.removeView(it) }
+            (windowRootView ?: rootView)?.let { windowManager?.removeView(it) }
         } catch (_: Exception) {}
         rootView = null
+        windowRootView = null
         params = null
         LogBus.log(TAG, "플로팅 자막창 종료")
         super.onDestroy()
