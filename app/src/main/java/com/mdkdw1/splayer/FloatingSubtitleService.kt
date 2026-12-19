@@ -3,9 +3,11 @@ package com.mdkdw1.splayer
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Typeface
@@ -27,19 +29,30 @@ import kotlin.math.roundToInt
  * LiveBridge 스타일 시스템 전역 플로팅 자막 오버레이 서비스.
  * - YouTube, OTT, 웹 브라우저, 화상회의 등 어떤 앱 위에도 실시간 이중 자막 표시
  * - 드래그 위치 이동 / 글자 크기 조절(-, +) / 배경 투명도 토글 / 원문·번역 표시 모드 전환
- * - 터치 통과(잠금) 모드 지원: 영상 조작을 방해하지 않음
+ * - 터치 잠금 모드: 영상 조작을 방해하지 않음 (알림에서 해제)
+ * - 설정(글자 크기/배경/표시 모드)은 서비스 재시작 후에도 유지
  * - 1.5x 이상 배속 재생 시 다음 줄 미리보기 표시 지원
  */
 class FloatingSubtitleService : Service() {
 
     enum class DisplayMode { DUAL, TRANSLATED_ONLY, ORIGINAL_ONLY }
 
+    private data class PendingCue(
+        val original: String,
+        val translated: String,
+        val nextPreview: String?,
+        val playbackSpeed: Float,
+        val isFinal: Boolean
+    )
+
     companion object {
         private const val TAG = "FloatingSub"
         private const val CHANNEL_ID = "splayer_overlay"
         private const val NOTIF_ID = 1002
+        private const val PREFS = "splayer_overlay_prefs"
 
         const val ACTION_STOP = "com.mdkdw1.splayer.ACTION_STOP_OVERLAY"
+        const val ACTION_UNLOCK = "com.mdkdw1.splayer.ACTION_UNLOCK_OVERLAY"
 
         @Volatile
         var isRunning: Boolean = false
@@ -48,11 +61,15 @@ class FloatingSubtitleService : Service() {
         @Volatile
         private var instance: FloatingSubtitleService? = null
 
+        @Volatile
+        private var pendingCue: PendingCue? = null
+
         fun start(context: Context) {
             if (!OverlayPermissionHelper.canDrawOverlays(context)) {
                 LogBus.log(TAG, "오버레이 권한 없음")
                 return
             }
+            if (isRunning) return
             val intent = Intent(context, FloatingSubtitleService::class.java)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(intent)
@@ -75,7 +92,9 @@ class FloatingSubtitleService : Service() {
             playbackSpeed: Float = 1.0f,
             isFinal: Boolean = true
         ) {
-            instance?.postUpdate(original, translated, nextPreview, playbackSpeed, isFinal)
+            val cue = PendingCue(original, translated, nextPreview, playbackSpeed, isFinal)
+            pendingCue = cue
+            instance?.postUpdate(cue)
         }
     }
 
@@ -91,10 +110,12 @@ class FloatingSubtitleService : Service() {
     private var speedBadgeView: TextView? = null
     private var modeBtn: TextView? = null
     private var opacityBtn: TextView? = null
+    private var lockBtn: TextView? = null
 
     private var fontSizeSp: Float = 18f
     private var bgAlpha: Int = 205 // 0~255
     private var displayMode: DisplayMode = DisplayMode.DUAL
+    private var touchLocked: Boolean = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -102,17 +123,50 @@ class FloatingSubtitleService : Service() {
         super.onCreate()
         instance = this
         isRunning = true
-        startForeground(NOTIF_ID, buildNotification())
+        loadPrefs()
+        startForegroundCompat()
         setupOverlayWindow()
+        pendingCue?.let { postUpdate(it) }
         LogBus.log(TAG, "플로팅 자막창 시작")
     }
 
+    private fun startForegroundCompat() {
+        val notification = buildNotification()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        } else {
+            startForeground(NOTIF_ID, notification)
+        }
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
-            stopSelf()
-            return START_NOT_STICKY
+        when (intent?.action) {
+            ACTION_STOP -> {
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            ACTION_UNLOCK -> {
+                setTouchLocked(false)
+            }
         }
         return START_STICKY
+    }
+
+    private fun loadPrefs() {
+        val p = getSharedPreferences(PREFS, MODE_PRIVATE)
+        fontSizeSp = p.getFloat("font_size", 18f).coerceIn(12f, 32f)
+        bgAlpha = p.getInt("bg_alpha", 205).coerceIn(0, 255)
+        displayMode = try {
+            DisplayMode.valueOf(p.getString("display_mode", DisplayMode.DUAL.name) ?: DisplayMode.DUAL.name)
+        } catch (_: Exception) { DisplayMode.DUAL }
+    }
+
+    private fun savePrefs() {
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+            .putFloat("font_size", fontSizeSp)
+            .putInt("bg_alpha", bgAlpha)
+            .putString("display_mode", displayMode.name)
+            .apply()
     }
 
     private fun dp(value: Int): Int =
@@ -184,27 +238,26 @@ class FloatingSubtitleService : Service() {
             setPadding(dp(6), 0, dp(6), 0)
         }
 
-        modeBtn = makeControlButton("이중") {
+        modeBtn = makeControlButton(modeLabel()) {
             displayMode = when (displayMode) {
                 DisplayMode.DUAL -> DisplayMode.TRANSLATED_ONLY
                 DisplayMode.TRANSLATED_ONLY -> DisplayMode.ORIGINAL_ONLY
                 DisplayMode.ORIGINAL_ONLY -> DisplayMode.DUAL
             }
-            modeBtn?.text = when (displayMode) {
-                DisplayMode.DUAL -> "이중"
-                DisplayMode.TRANSLATED_ONLY -> "번역"
-                DisplayMode.ORIGINAL_ONLY -> "원문"
-            }
+            modeBtn?.text = modeLabel()
+            savePrefs()
             applyDisplayMode()
         }
 
         val decBtn = makeControlButton("A-") {
             fontSizeSp = (fontSizeSp - 2f).coerceAtLeast(12f)
+            savePrefs()
             applyFontSizes()
         }
 
         val incBtn = makeControlButton("A+") {
             fontSizeSp = (fontSizeSp + 2f).coerceAtMost(32f)
+            savePrefs()
             applyFontSizes()
         }
 
@@ -214,7 +267,12 @@ class FloatingSubtitleService : Service() {
                 bgAlpha >= 120 -> 50
                 else -> 205
             }
+            savePrefs()
             rootView?.background = buildBackgroundDrawable()
+        }
+
+        lockBtn = makeControlButton("🔒") {
+            setTouchLocked(!touchLocked)
         }
 
         val closeBtn = makeControlButton("✕") {
@@ -227,6 +285,7 @@ class FloatingSubtitleService : Service() {
         header.addView(decBtn)
         header.addView(incBtn)
         header.addView(opacityBtn)
+        header.addView(lockBtn)
         header.addView(closeBtn)
         headerBar = header
 
@@ -277,23 +336,26 @@ class FloatingSubtitleService : Service() {
         }
     }
 
+    private fun modeLabel(): String = when (displayMode) {
+        DisplayMode.DUAL -> "이중"
+        DisplayMode.TRANSLATED_ONLY -> "번역"
+        DisplayMode.ORIGINAL_ONLY -> "원문"
+    }
+
     private fun makeControlButton(label: String, onClick: () -> Unit): TextView {
         return TextView(this).apply {
             text = label
             setTextColor(Color.rgb(228, 228, 231))
-            textSize = 11f
-            setPadding(dp(7), dp(3), dp(7), dp(3))
+            textSize = 12f
+            setPadding(dp(8), dp(4), dp(8), dp(4))
             setOnClickListener { onClick() }
         }
     }
 
     private fun applyFontSizes() {
         originalTextView?.textSize = (fontSizeSp * 0.74f).coerceAtLeast(11f)
-        translatedTextView?.textSize = if (displayMode == DisplayMode.ORIGINAL_ONLY) {
-            fontSizeSp
-        } else {
-            fontSizeSp
-        }
+        translatedTextView?.textSize = fontSizeSp
+        nextPreviewTextView?.textSize = (fontSizeSp * 0.62f).coerceAtLeast(10f)
     }
 
     private fun applyDisplayMode() {
@@ -315,6 +377,25 @@ class FloatingSubtitleService : Service() {
         }
     }
 
+    private fun setTouchLocked(locked: Boolean) {
+        touchLocked = locked
+        val lp = params ?: return
+        val root = rootView ?: return
+        lp.flags = if (locked) {
+            lp.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        } else {
+            lp.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+        }
+        try {
+            windowManager?.updateViewLayout(root, lp)
+        } catch (e: Exception) {
+            LogBus.log(TAG, "터치 잠금 적용 실패: ${e.message}")
+        }
+        lockBtn?.text = if (locked) "🔓" else "🔒"
+        updateNotification()
+        LogBus.log(TAG, if (locked) "터치 잠금 ON (알림에서 해제)" else "터치 잠금 OFF")
+    }
+
     private fun attachDragListener(target: View) {
         var startRawX = 0f
         var startRawY = 0f
@@ -322,6 +403,7 @@ class FloatingSubtitleService : Service() {
         var initY = 0
 
         target.setOnTouchListener { _, event ->
+            if (touchLocked) return@setOnTouchListener false
             val lp = params ?: return@setOnTouchListener false
             when (event.action) {
                 MotionEvent.ACTION_DOWN -> {
@@ -345,31 +427,25 @@ class FloatingSubtitleService : Service() {
         }
     }
 
-    private fun postUpdate(
-        original: String,
-        translated: String,
-        nextPreview: String?,
-        playbackSpeed: Float,
-        isFinal: Boolean
-    ) {
+    private fun postUpdate(cue: PendingCue) {
         mainHandler.post {
-            val orig = original.trim()
-            val trans = translated.trim().ifBlank { orig }
-            originalTextView?.text = if (orig != trans || displayMode == DisplayMode.ORIGINAL_ONLY) orig else ""
+            val orig = cue.original.trim()
+            val trans = cue.translated.trim().ifBlank { orig }
+            originalTextView?.text = if (orig.isNotBlank() && (orig != trans || displayMode == DisplayMode.ORIGINAL_ONLY)) orig else ""
             translatedTextView?.text = trans
             translatedTextView?.setTextColor(
-                if (isFinal) Color.WHITE else Color.rgb(212, 212, 216)
+                if (cue.isFinal) Color.WHITE else Color.rgb(212, 212, 216)
             )
 
-            if (playbackSpeed >= 1.25f || playbackSpeed <= 0.75f) {
-                speedBadgeView?.text = "%.2fx".format(playbackSpeed)
+            if (cue.playbackSpeed >= 1.25f || cue.playbackSpeed <= 0.75f) {
+                speedBadgeView?.text = "%.2fx".format(cue.playbackSpeed)
                 speedBadgeView?.visibility = View.VISIBLE
             } else {
                 speedBadgeView?.visibility = View.GONE
             }
 
-            if (!nextPreview.isNullOrBlank()) {
-                nextPreviewTextView?.text = "다음 · $nextPreview"
+            if (!cue.nextPreview.isNullOrBlank()) {
+                nextPreviewTextView?.text = "다음 · ${cue.nextPreview}"
                 nextPreviewTextView?.visibility = View.VISIBLE
             } else {
                 nextPreviewTextView?.visibility = View.GONE
@@ -381,13 +457,30 @@ class FloatingSubtitleService : Service() {
 
     override fun onDestroy() {
         isRunning = false
-        instance = null
+        if (instance === this) instance = null
+        pendingCue = null
+        mainHandler.removeCallbacksAndMessages(null)
         try {
             rootView?.let { windowManager?.removeView(it) }
         } catch (_: Exception) {}
         rootView = null
+        params = null
         LogBus.log(TAG, "플로팅 자막창 종료")
         super.onDestroy()
+    }
+
+    private fun updateNotification() {
+        try {
+            val mgr = getSystemService(NotificationManager::class.java)
+            mgr?.notify(NOTIF_ID, buildNotification())
+        } catch (_: Exception) {}
+    }
+
+    private fun servicePendingIntent(action: String, requestCode: Int): PendingIntent {
+        val intent = Intent(this, FloatingSubtitleService::class.java).setAction(action)
+        var flags = PendingIntent.FLAG_UPDATE_CURRENT
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) flags = flags or PendingIntent.FLAG_IMMUTABLE
+        return PendingIntent.getService(this, requestCode, intent, flags)
     }
 
     private fun buildNotification(): Notification {
@@ -403,9 +496,34 @@ class FloatingSubtitleService : Service() {
                 )
             }
         }
-        return Notification.Builder(this, CHANNEL_ID)
+        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Notification.Builder(this, CHANNEL_ID)
+        } else {
+            @Suppress("DEPRECATION")
+            Notification.Builder(this)
+        }
+        if (touchLocked) {
+            builder.addAction(
+                Notification.Action.Builder(
+                    android.R.drawable.ic_lock_lock,
+                    "터치 잠금 해제",
+                    servicePendingIntent(ACTION_UNLOCK, 2)
+                ).build()
+            )
+        }
+        builder.addAction(
+            Notification.Action.Builder(
+                android.R.drawable.ic_menu_close_clear_cancel,
+                "자막 끄기",
+                servicePendingIntent(ACTION_STOP, 1)
+            ).build()
+        )
+        return builder
             .setContentTitle("S-Player 플로팅 자막 실행 중")
-            .setContentText("다른 앱 위에 실시간 번역 자막을 표시하고 있습니다.")
+            .setContentText(
+                if (touchLocked) "터치 잠금됨 · 알림에서 해제할 수 있습니다"
+                else "다른 앱 위에 실시간 번역 자막을 표시하고 있습니다."
+            )
             .setSmallIcon(android.R.drawable.ic_media_play)
             .setOngoing(true)
             .build()

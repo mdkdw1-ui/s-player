@@ -111,6 +111,9 @@ object AudioDecoder {
                 }
             }
             Log.i(TAG, "디코딩 완료: ${frames} frames")
+            // 청크 경계에 걸려 남아 있던 리샘플 출력을 마저 기록한다.
+            val tail = resampler.flush()
+            if (tail.isNotEmpty()) writer.write(tail, tail.size)
             return true
         } catch (e: Exception) {
             Log.e(TAG, "디코딩 예외", e)

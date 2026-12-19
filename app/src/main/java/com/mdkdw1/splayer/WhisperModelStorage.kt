@@ -102,11 +102,15 @@ object WhisperModelStorage {
         return modelsDir
     }
 
+    /** 모델 크기(sizeMb) 기준 최소 정상 용량 (부분 다운로드 파일을 설치로 오인하지 않도록) */
+    fun minValidSize(model: WhisperModel): Long =
+        if (model.sizeMb <= 0) 1_000_000L else (model.sizeMb.toLong() * 1024L * 1024L * 8L / 10L)
+
     fun exists(context: Context, model: WhisperModel): Boolean {
         val dir = getModelsDir(context, createIfMissing = false) ?: return false
         val fileName = "ggml-${model.id}.bin"
         val f = dir.findFile(fileName) ?: return false
-        return f.exists() && f.length() > 1_000_000
+        return f.exists() && f.length() >= minValidSize(model)
     }
 
     fun size(context: Context, model: WhisperModel): Long {
@@ -123,13 +127,24 @@ object WhisperModelStorage {
         }
 
         val doc = getModelFile(context, model) ?: return null
-        if (!doc.exists() || doc.length() < 1_000_000) return null
+        if (!doc.exists() || doc.length() < minValidSize(model)) return null
 
         return try {
+            // 임시 파일에 복사 후 교체해 중간 실패 시 반쪽 캐시가 남지 않게 한다.
+            val tmp = File(context.cacheDir, "ggml-${model.id}.bin.tmp")
             context.contentResolver.openInputStream(doc.uri)?.use { input ->
-                target.outputStream().use { output ->
+                tmp.outputStream().use { output ->
                     input.copyTo(output, 128 * 1024)
                 }
+            } ?: return null
+            if (tmp.length() < minValidSize(model)) {
+                tmp.delete()
+                return null
+            }
+            if (target.exists()) target.delete()
+            if (!tmp.renameTo(target)) {
+                tmp.copyTo(target, overwrite = true)
+                tmp.delete()
             }
             LogBus.log(TAG, "캐시 복사 완료: ${target.absolutePath} (${target.length()} bytes)")
             target

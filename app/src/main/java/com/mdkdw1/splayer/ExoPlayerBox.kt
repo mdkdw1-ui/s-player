@@ -17,6 +17,8 @@ import androidx.media3.common.PlaybackParameters
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.io.File
 
 @Composable
@@ -40,29 +42,38 @@ fun ExoPlayerBox(
         }
     }
 
+    // onPlaybackPosition 람다가 매 리컴포지션마다 새로 만들어져도 폴링 루프가 재시작되지 않게 한다.
+    val positionCallback by rememberUpdatedState(onPlaybackPosition)
+
     // 오프셋이 적용된 임시 SRT 파일
     var adjustedSrtFile by remember { mutableStateOf<File?>(null) }
 
-    // 오프셋 변경 시 SRT 재생성
+    // 오프셋 변경 시 SRT 재생성 (파일 IO 는 IO 디스패처에서)
     LaunchedEffect(subtitleFile, subtitleOffsetSec) {
-        if (subtitleFile == null || !subtitleFile.exists()) {
+        val file = subtitleFile
+        if (file == null || !file.exists()) {
             adjustedSrtFile = null
             return@LaunchedEffect
         }
         adjustedSrtFile = if (kotlin.math.abs(subtitleOffsetSec) < 0.05f) {
-            subtitleFile
+            file
         } else {
-            val adjusted = File(subtitleFile.parentFile, "adjusted_${subtitleFile.name}")
-            try {
-                shiftSrt(subtitleFile, adjusted, subtitleOffsetSec)
-                adjusted
-            } catch (e: Exception) {
-                subtitleFile
+            withContext(Dispatchers.IO) {
+                try {
+                    val adjusted = File(file.parentFile, "adjusted_${file.name}")
+                    val offsetMs = (subtitleOffsetSec * 1000).toLong()
+                    adjusted.writeText(SrtUtils.shiftSrtText(file.readText(), offsetMs))
+                    adjusted
+                } catch (e: Exception) {
+                    LogBus.log("ExoPlayer", "SRT 오프셋 적용 실패: ${e.message}")
+                    file
+                }
             }
         }
     }
 
     // 미디어 로드
+    val loadedUrl = remember { mutableStateOf<String?>(null) }
     LaunchedEffect(url, adjustedSrtFile, subtitleEnabled, useExternalSubtitle) {
         val builder = MediaItem.Builder().setUri(url)
         val srt = adjustedSrtFile
@@ -74,21 +85,25 @@ fun ExoPlayerBox(
                 .build()
             builder.setSubtitleConfigurations(listOf(subtitle))
         }
+        // 같은 영상에서 자막/오프셋만 바뀔 때는 재생 위치를 유지한다.
+        val sameUrl = loadedUrl.value == url
+        val keepPosition = if (sameUrl) player.currentPosition else 0L
         player.setMediaItem(builder.build())
         player.prepare()
+        if (sameUrl && keepPosition > 0) player.seekTo(keepPosition)
         player.play()
+        loadedUrl.value = url
     }
 
     LaunchedEffect(speed) {
-        player.playbackParameters = SpeedSubtitleHelper.buildPlaybackParameters(speed)
+        player.playbackParameters = PlaybackParameters(speed.coerceIn(0.25f, 4.0f), 1.0f)
     }
 
     // 재생 위치 콜백 (100ms 폴링)
-    LaunchedEffect(player, onPlaybackPosition) {
-        if (onPlaybackPosition == null) return@LaunchedEffect
+    LaunchedEffect(player) {
         while (true) {
             try {
-                onPlaybackPosition(player.currentPosition)
+                positionCallback?.invoke(player.currentPosition)
             } catch (_: Exception) {}
             kotlinx.coroutines.delay(100)
         }
@@ -122,11 +137,17 @@ fun ExoPlayerBox(
             act?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
             @Suppress("DEPRECATION")
             act?.window?.decorView?.systemUiVisibility = View.SYSTEM_UI_FLAG_VISIBLE
+            act?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
     }
 
     DisposableEffect(Unit) {
-        onDispose { player.release() }
+        onDispose {
+            try {
+                player.pause()
+                player.release()
+            } catch (_: Exception) {}
+        }
     }
 
     AndroidView(
@@ -171,34 +192,4 @@ fun ExoPlayerBox(
             view.subtitleView?.setFractionalTextSize(subtitleSizeFraction)
         }
     )
-}
-
-/**
- * SRT 타임스탬프를 offsetSec 초만큼 이동.
- */
-private fun shiftSrt(input: File, output: File, offsetSec: Float) {
-    val offsetMs = (offsetSec * 1000).toLong()
-    val sb = StringBuilder()
-    input.readLines().forEach { line ->
-        val m = Regex("^(\\d{2}):(\\d{2}):(\\d{2}),(\\d{3}) --> (\\d{2}):(\\d{2}):(\\d{2}),(\\d{3})$").find(line)
-        if (m != null) {
-            val g = m.groupValues
-            val startMs = g[1].toLong()*3600000 + g[2].toLong()*60000 + g[3].toLong()*1000 + g[4].toLong()
-            val endMs   = g[5].toLong()*3600000 + g[6].toLong()*60000 + g[7].toLong()*1000 + g[8].toLong()
-            val newStart = (startMs + offsetMs).coerceAtLeast(0)
-            val newEnd = (endMs + offsetMs).coerceAtLeast(0)
-            sb.append(formatSrtTime(newStart)).append(" --> ").append(formatSrtTime(newEnd)).append('\n')
-        } else {
-            sb.append(line).append('\n')
-        }
-    }
-    output.writeText(sb.toString())
-}
-
-private fun formatSrtTime(ms: Long): String {
-    val h = ms / 3600000
-    val m = (ms % 3600000) / 60000
-    val s = (ms % 60000) / 1000
-    val msec = ms % 1000
-    return "%02d:%02d:%02d,%03d".format(h, m, s, msec)
 }

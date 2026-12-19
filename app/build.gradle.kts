@@ -18,8 +18,8 @@ android {
         applicationId = "com.mdkdw1.splayer"
         minSdk = 24
         targetSdk = 34
-        versionCode = 8
-        versionName = "0.8.0"
+        versionCode = 9
+        versionName = "0.8.1"
 
         // Groq API 키 (GitHub Secret 에서 주입)
         buildConfigField(
@@ -104,6 +104,10 @@ android {
         resources.excludes += "META-INF/NOTICE*"
         jniLibs.useLegacyPackaging = true
     }
+
+    testOptions {
+        unitTests.isReturnDefaultValues = true
+    }
 }
 
 dependencies {
@@ -131,4 +135,6 @@ dependencies {
     implementation("com.github.TeamNewPipe:NewPipeExtractor:v0.26.5")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
+
+    testImplementation("junit:junit:4.13.2")
 }

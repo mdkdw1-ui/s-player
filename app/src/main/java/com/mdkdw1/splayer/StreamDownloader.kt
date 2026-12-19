@@ -16,12 +16,13 @@ object StreamDownloader {
     private const val MAX_RETRY = 5
     private const val CHUNK = 64 * 1024
 
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(30, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
-        .writeTimeout(30, TimeUnit.SECONDS)
-        .retryOnConnectionFailure(true)
-        .build()
+    private val client: OkHttpClient by lazy {
+        HttpClient.newBuilder()
+            .connectTimeout(30, TimeUnit.SECONDS)
+            .readTimeout(60, TimeUnit.SECONDS)
+            .writeTimeout(30, TimeUnit.SECONDS)
+            .build()
+    }
 
     suspend fun download(
         context: Context,
@@ -115,15 +116,17 @@ object StreamDownloader {
                                     raf.seek(downloaded[i])
                                     val buf = ByteArray(CHUNK)
                                     while (true) {
+                                        val remaining = need - downloaded[i]
+                                        if (remaining <= 0) break
                                         val n = input.read(buf)
                                         if (n <= 0) break
-                                        raf.write(buf, 0, n)
-                                        downloaded[i] = downloaded[i] + n
+                                        // 서버가 요청 범위를 넘겨 보내도 파트 경계를 넘지 않게 제한한다.
+                                        val toWrite = minOf(n.toLong(), remaining).toInt()
+                                        raf.write(buf, 0, toWrite)
+                                        downloaded[i] = downloaded[i] + toWrite
 
                                         val totalDone = synchronized(lock) { downloaded.sum() }
                                         onProgress(totalDone.toFloat() / totalSize)
-
-                                        if (downloaded[i] >= need) break
                                     }
                                 }
                             }
@@ -197,6 +200,8 @@ object StreamDownloader {
                     val isPartial = resp.code == 206
                     if (!resp.isSuccessful && !isPartial) {
                         LogBus.log(TAG, "HTTP ${resp.code}")
+                        // 5xx 는 일시 오류일 수 있으니 재시도
+                        if (resp.code in 500..599) throw Exception("HTTP ${resp.code}")
                         return null
                     }
                     val body = resp.body ?: return null

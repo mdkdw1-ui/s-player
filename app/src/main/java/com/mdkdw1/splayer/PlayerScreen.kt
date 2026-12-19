@@ -70,7 +70,7 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
     val webViewReloadKey by vm.webViewReloadKey.collectAsState()
     val subtitleOffset by vm.subtitleOffset.collectAsState()
     val subtitleTrack by vm.subtitleTrack.collectAsState()
-    val playbackPositionMs by vm.playbackPositionMs.collectAsState()
+    val playbackPositionState = vm.playbackPositionMs.collectAsState()
     val streamingStt by vm.streamingStt.collectAsState()
 
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
@@ -92,9 +92,11 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
         onDenied = { LogBus.log("CAP", "권한 거부됨") }
     )
 
-    val overlayLauncher = rememberOverlayPermissionLauncher {
-        if (OverlayPermissionHelper.canDrawOverlays(ctx)) {
+    val overlayLauncher = rememberOverlayPermissionLauncher { granted ->
+        if (granted) {
             FloatingSubtitleService.start(ctx)
+        } else {
+            LogBus.log("UI", "오버레이 권한 거부됨")
         }
     }
 
@@ -133,7 +135,9 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
             },
             navigationIcon = {
                 if (mode == PlayerMode.WEBVIEW) {
-                    IconButton(onClick = { webViewRef?.goBack() }) {
+                    IconButton(onClick = {
+                        webViewRef?.let { wv -> if (wv.canGoBack()) wv.goBack() }
+                    }) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "뒤로")
                     }
                 }
@@ -473,23 +477,27 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
 
         // 본문 영역
         // 현재 재생 시간에 맞는 자막 (오버레이용)
-        val cueResult = remember(subtitleTrack, playbackPositionMs, subtitleOffset, speed) {
-            SpeedSubtitleHelper.findActiveCue(
-                track = subtitleTrack,
-                positionMs = playbackPositionMs,
-                offsetSec = subtitleOffset,
-                playbackSpeed = speed,
-                speedAdaptive = true
-            )
+        // 재생 위치가 100ms 마다 갱신되어도 실제 자막이 바뀔 때만 리컴포지션되도록 derivedStateOf 를 쓴다.
+        val cueResult by remember(subtitleTrack, subtitleOffset, speed) {
+            derivedStateOf {
+                SpeedSubtitleHelper.findActiveCue(
+                    track = subtitleTrack,
+                    positionMs = playbackPositionState.value,
+                    offsetSec = subtitleOffset,
+                    playbackSpeed = speed,
+                    speedAdaptive = true
+                )
+            }
         }
         val currentLiveCue = cueResult.current
+        val nextLiveCue = cueResult.nextPreview
 
-        LaunchedEffect(cueResult, speed) {
-            if (FloatingSubtitleService.isRunning && cueResult.current != null) {
+        LaunchedEffect(currentLiveCue, nextLiveCue, speed) {
+            if (FloatingSubtitleService.isRunning && currentLiveCue != null) {
                 FloatingSubtitleService.updateCue(
-                    original = cueResult.current.original,
-                    translated = cueResult.current.translated,
-                    nextPreview = cueResult.nextPreview?.translated?.ifBlank { cueResult.nextPreview.original },
+                    original = currentLiveCue.original,
+                    translated = currentLiveCue.translated,
+                    nextPreview = nextLiveCue?.translated?.ifBlank { nextLiveCue.original },
                     playbackSpeed = speed,
                     isFinal = true
                 )

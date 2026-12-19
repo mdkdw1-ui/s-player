@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -34,19 +35,25 @@ class JsBridge(
     private val onUrlChanged: (String) -> Unit,
     private val onLog: (String) -> Unit
 ) {
-    @JavascriptInterface fun onCaption(text: String) { onCaption(text) }
+    @JavascriptInterface fun onCaption(text: String) {
+        try { if (text.isNotBlank()) onCaption(text) } catch (_: Throwable) {}
+    }
 
     @JavascriptInterface
     fun onAudio(dataJson: String) {
-        val arr = JSONArray(dataJson)
-        val out = FloatArray(arr.length())
-        for (i in 0 until arr.length()) out[i] = arr.getDouble(i).toFloat()
-        onAudioChunk(out)
+        // JS 브리지 스레드에서 파싱 예외가 나면 앱이 종료되므로 방어한다.
+        try {
+            val arr = JSONArray(dataJson)
+            val out = FloatArray(arr.length())
+            for (i in 0 until arr.length()) out[i] = arr.getDouble(i).toFloat()
+            onAudioChunk(out)
+        } catch (_: Throwable) {
+        }
     }
 
-    @JavascriptInterface fun onVideoFound(found: Boolean) { onVideoFound(found) }
-    @JavascriptInterface fun onUrlChanged(url: String) { onUrlChanged(url) }
-    @JavascriptInterface fun onLog(msg: String) { onLog(msg) }
+    @JavascriptInterface fun onVideoFound(found: Boolean) { try { onVideoFound(found) } catch (_: Throwable) {} }
+    @JavascriptInterface fun onUrlChanged(url: String) { try { onUrlChanged(url) } catch (_: Throwable) {} }
+    @JavascriptInterface fun onLog(msg: String) { try { onLog(msg) } catch (_: Throwable) {} }
 }
 
 @SuppressLint("SetJavaScriptEnabled")
@@ -100,13 +107,25 @@ fun WebViewBox(
 
     LaunchedEffect(pageGeneration, webView) {
         val wv = webView ?: return@LaunchedEffect
-        repeat(10) { i ->
-            delay(1000)
+        // 초기 로딩 직후 DOM 이 늦게 구성되는 사이트를 위해 몇 차례 재주입한다.
+        repeat(3) {
+            delay(1500)
             try {
                 wv.injectAudioCaptureScript()
-                onLog("re-inject #${i + 1}")
             } catch (e: Exception) {
                 onLog("re-inject fail: ${e.message}")
+            }
+        }
+    }
+
+    // 컴포지션이 해제될 때 WebView 를 명시적으로 파괴해 메모리 누수를 막는다.
+    DisposableEffect(Unit) {
+        onDispose {
+            webView?.let { wv ->
+                try { wv.stopLoading() } catch (_: Exception) {}
+                try { wv.removeJavascriptInterface("AndroidBridge") } catch (_: Exception) {}
+                try { (wv.parent as? android.view.ViewGroup)?.removeView(wv) } catch (_: Exception) {}
+                try { wv.destroy() } catch (_: Exception) {}
             }
         }
     }

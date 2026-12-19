@@ -6,16 +6,17 @@ import org.schabi.newpipe.extractor.downloader.Downloader
 import org.schabi.newpipe.extractor.downloader.Request
 import org.schabi.newpipe.extractor.downloader.Response
 import org.schabi.newpipe.extractor.exceptions.ReCaptchaException
-import java.io.IOException
 import java.util.concurrent.TimeUnit
 
 class DownloaderImpl : Downloader() {
 
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(30, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
-        .writeTimeout(30, TimeUnit.SECONDS)
-        .build()
+    private val client: OkHttpClient by lazy {
+        HttpClient.newBuilder()
+            .connectTimeout(30, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .writeTimeout(30, TimeUnit.SECONDS)
+            .build()
+    }
 
     override fun execute(request: Request): Response {
         val httpMethod = request.httpMethod()
@@ -36,22 +37,23 @@ class DownloaderImpl : Downloader() {
             }
         }
 
-        val response = client.newCall(requestBuilder.build()).execute()
+        // Response.use 로 커넥션을 반드시 반납한다 (이전에는 누수됐다).
+        return client.newCall(requestBuilder.build()).execute().use { response ->
+            val responseBody = response.body?.string()
+            val responseHeaders = response.headers
 
-        val responseBody = response.body?.string()
-        val responseHeaders = response.headers
+            if (response.code == 429) {
+                throw ReCaptchaException("reCaptcha challenge requested", url)
+            }
 
-        if (response.code == 429) {
-            throw ReCaptchaException("reCaptcha challenge requested", url)
+            Response(
+                response.code,
+                response.message,
+                responseHeaders.toMultimap(),
+                responseBody,
+                response.request.url.toString()
+            )
         }
-
-        return Response(
-            response.code,
-            response.message,
-            responseHeaders.toMultimap(),
-            responseBody,
-            response.request.url.toString()
-        )
     }
 
     companion object {

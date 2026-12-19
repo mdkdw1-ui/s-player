@@ -1,23 +1,22 @@
 package com.mdkdw1.splayer
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
 
 import android.content.Context
 import android.net.Uri
-import android.util.Log
 import com.mdkdw1.splayer.audio.AudioDecoder
 import com.mdkdw1.splayer.audio.AudioPaths
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 object SubtitlePipeline {
 
     private const val TAG = "SubtitlePipeline"
-    private const val SEP = " ||| "
 
     data class Segment(
         val startMs: Long,
@@ -33,7 +32,6 @@ object SubtitlePipeline {
         val engine: String? = null
     )
 
-    // ================== 로컬 파일 ==================
     suspend fun run(
         context: Context,
         sourceUri: Uri,
@@ -80,6 +78,7 @@ object SubtitlePipeline {
             onProgress(Progress("cache", 100, "캐시된 자막 로드", "cache"))
             val srt = SubtitleCache.read(context, url, targetLang)
             if (srt != null) {
+                SubtitleCache.readMeta(context, url, targetLang)?.let { onStreamInfo(it) }
                 SubtitleCache.parseSrt(srt).forEach { onSegment(it) }
                 return@withContext SubtitleCache.srtFile(context, url, targetLang)
             }
@@ -97,7 +96,7 @@ object SubtitlePipeline {
 
         onProgress(Progress("download", 0, "다운로드 시작..."))
         val audioFile = StreamDownloader.download(context, audioUrl, "url_input", ext) { p ->
-            onProgress(Progress("download", (p * 100).toInt(), "다운로드 ${(p*100).toInt()}%"))
+            onProgress(Progress("download", (p * 100).toInt(), "다운로드 ${(p * 100).toInt()}%"))
         }
         if (audioFile == null) { onProgress(Progress("error", 0, "다운로드 실패")); return@withContext null }
         onProgress(Progress("download", 100, "다운로드 완료"))
@@ -110,7 +109,9 @@ object SubtitlePipeline {
         if (!decodeOk || !wavFile.exists()) { onProgress(Progress("error", 0, "디코딩 실패")); return@withContext null }
         onProgress(Progress("decode", 100, "디코딩 완료"))
 
-        runSttAndTranslate(context, wavFile, model, sourceLang, targetLang, onProgress, onSegment, url, onLanguageDetected)
+        val result = runSttAndTranslate(context, wavFile, model, sourceLang, targetLang, onProgress, onSegment, url, onLanguageDetected)
+        if (result != null) SubtitleCache.writeMeta(context, url, targetLang, info)
+        result
     }
 
     // ================== STT + 번역 ==================
@@ -132,11 +133,16 @@ object SubtitlePipeline {
         // ---------- STT ----------
         if (model.isCloud) {
             onProgress(Progress("stt", 0, "Groq 처리 중...", "groq"))
-            val r = GroqStt.transcribe(wavFile, sourceLang) { p ->
-                onProgress(Progress("stt", p, "Groq $p%", "groq"))
+            val r = try {
+                GroqStt.transcribe(wavFile, sourceLang) { p ->
+                    onProgress(Progress("stt", p, "Groq $p%", "groq"))
+                }
+            } catch (e: Exception) {
+                LogBus.log(TAG, "Groq 예외: ${e.message}")
+                null
             }
             if (r == null) { onProgress(Progress("error", 0, "Groq 실패")); return null }
-            // Groq 감지 언어를 신뢰하지 않음 (버그 있음)
+            // Grain 감지 언어를 신뢰하지 않음 (버그 있음)
             // 사용자가 명시한 sourceLang 을 그대로 사용
             if (sourceLang != "auto") {
                 detectedLang = sourceLang
@@ -150,7 +156,8 @@ object SubtitlePipeline {
             if (!WhisperModelDownloader.isInstalled(context, model)) {
                 onProgress(Progress("error", 0, "모델 미설치")); return null
             }
-            val cachedModel = WhisperModelStorage.copyToCache(context, model) ?: return null
+            val cachedModel = WhisperModelStorage.copyToCache(context, model)
+            if (cachedModel == null) { onProgress(Progress("error", 0, "모델 캐시 복사 실패")); return null }
             onProgress(Progress("stt", 0, "음성 인식 중...", "local"))
             val threads = Runtime.getRuntime().availableProcessors().coerceAtMost(8)
             val queue = java.util.concurrent.LinkedBlockingQueue<Triple<Long, Long, String>>()
@@ -188,63 +195,44 @@ object SubtitlePipeline {
 
         LogBus.log(TAG, "STT 완료: ${rawTexts.size} 세그먼트")
 
-        // ---------- 언어 정규화 ----------
-        fun normalizeLang(lang: String): String = when (lang.lowercase()) {
-            "japanese", "ja", "jp" -> "ja"
-            "korean", "ko", "kr" -> "ko"
-            "english", "en" -> "en"
-            "chinese", "zh", "cn" -> "zh"
-            "spanish", "es" -> "es"
-            "french", "fr" -> "fr"
-            "german", "de" -> "de"
-            "italian", "it" -> "it"
-            "portuguese", "pt" -> "pt"
-            "russian", "ru" -> "ru"
-            // 신뢰할 수 없는 감지 (Groq 버그) → "auto" 취급
-            "latin", "la", "unknown", "und", "" -> "auto"
-            else -> lang.lowercase().take(2)
-        }
-
         // 감지 언어가 신뢰 불가면 사용자 선택 우선
-        val userLang = if (sourceLang != "auto") normalizeLang(sourceLang) else "auto"
-        val groqLang = detectedLang?.let { normalizeLang(it) } ?: "auto"
+        val userLang = if (sourceLang != "auto") SubtitleTextUtils.normalizeLang(sourceLang) else "auto"
+        val groqLang = detectedLang?.let { SubtitleTextUtils.normalizeLang(it) } ?: "auto"
+        val actualSource = SubtitleTextUtils.resolveSourceLang(sourceLang, detectedLang)
 
-        val actualSource = when {
-            userLang != "auto" -> userLang                       // 사용자 선택 최우선
-            groqLang != "auto" -> groqLang                       // Groq 감지 신뢰
-            else -> "ja"                                          // 기본
-        }
-
-        LogBus.log(TAG, "언어 결정: user=$userLang, groq=$groqLang, final=$actualSource")
+        LogBus.log(TAG, "언어 결정: user=$userLang, detected=$groqLang, final=$actualSource")
 
         val collected = mutableListOf<Segment>()
 
         // ---------- 번역 ----------
         if (targetLang == actualSource) {
             rawTexts.forEach { (s, e, t) -> collected.add(Segment(s, e, t, t)) }
-        } else if (TexTraTranslator.isConfigured()) {
-            // ===== TexTra: 병렬 번역 =====
-            LogBus.log(TAG, "★★★ TexTra 병렬 번역 모드 (동시 3개) ★★★")
+        } else if (rawTexts.isNotEmpty()) {
+            val useTexTra = TexTraTranslator.isConfigured()
+            LogBus.log(TAG, if (useTexTra) "★★★ TexTra 병렬 번역 모드 (동시 2개) ★★★" else "★★★ Google 번역 모드 ★★★")
             LogBus.log(TAG, "   총 ${rawTexts.size}개, src=$actualSource → tgt=$targetLang")
-            onProgress(Progress("translate", 0, "TexTra 병렬 번역 시작...", "textra"))
+            onProgress(Progress("translate", 0, if (useTexTra) "TexTra 병렬 번역 시작..." else "Google 번역 시작...", if (useTexTra) "textra" else "google"))
 
             val total = rawTexts.size
             val results = arrayOfNulls<String>(total)
-            val semaphore = kotlinx.coroutines.sync.Semaphore(2)
-            val doneCount = java.util.concurrent.atomic.AtomicInteger(0)
-            val successCount = java.util.concurrent.atomic.AtomicInteger(0)
-
+            val doneCount = AtomicInteger(0)
+            val successCount = AtomicInteger(0)
             val startTime = System.currentTimeMillis()
+            val semaphore = Semaphore(if (useTexTra) 2 else 3)
 
-            kotlinx.coroutines.coroutineScope {
+            coroutineScope {
                 rawTexts.forEachIndexed { i, triple ->
                     launch(Dispatchers.IO) {
                         semaphore.withPermit {
-                            val tr = try {
-                                TexTraTranslator.translate(triple.third, targetLang, actualSource) ?: ""
-                            } catch (ex: Exception) {
-                                LogBus.log(TAG, "TexTra [$i] 예외: ${ex.message}")
-                                ""
+                            val tr = if (useTexTra) {
+                                try {
+                                    Translator.translate(triple.third, targetLang, actualSource)
+                                } catch (ex: Exception) {
+                                    LogBus.log(TAG, "번역 [$i] 예외: ${ex.message}")
+                                    ""
+                                }
+                            } else {
+                                Translator.googleTranslate(triple.third, targetLang, actualSource)
                             }
                             results[i] = tr
                             if (tr.isNotBlank()) successCount.incrementAndGet()
@@ -252,15 +240,18 @@ object SubtitlePipeline {
                             val done = doneCount.incrementAndGet()
                             val elapsed = System.currentTimeMillis() - startTime
                             val eta = if (done > 0) (elapsed * (total - done) / done) / 1000 else 0
+                            val engineLabel = if (useTexTra) "TexTra" else "Google"
                             onProgress(
                                 Progress(
                                     "translate",
                                     done * 100 / total,
-                                    "TexTra $done/$total (성공 ${successCount.get()}, 남은 ${eta}초)",
-                                    "textra"
+                                    "$engineLabel $done/$total (성공 ${successCount.get()}, 남은 ${eta}초)",
+                                    if (useTexTra) "textra" else "google"
                                 )
                             )
-                            LogBus.log(TAG, "  [$done/$total] ${triple.third.take(20)} → ${tr.take(20)}")
+                            if (done % 5 == 0 || done == total) {
+                                LogBus.log(TAG, "  [$done/$total] ${triple.third.take(20)} → ${tr.take(20)}")
+                            }
                         }
                     }
                 }
@@ -271,57 +262,11 @@ object SubtitlePipeline {
                 collected.add(Segment(s, e, t, results[i] ?: ""))
             }
             val elapsedTotal = (System.currentTimeMillis() - startTime) / 1000.0
-            LogBus.log(TAG, "★★★ TexTra 완료: ${successCount.get()}/${total} 성공 (%.1f초) ★★★".format(elapsedTotal))
-        } else {
-            // ===== Google: 통번역 =====
-            val combinedText = rawTexts.joinToString(SEP) { it.third }
-            LogBus.log(TAG, "★★★ Google 통번역 모드 ★★★")
-            LogBus.log(TAG, "   ${rawTexts.size}개, ${combinedText.length}자, src=$actualSource")
-            onProgress(Progress("translate", 0, "Google 통번역 ($actualSource → $targetLang)", "google"))
-
-            val combinedTrans: String = try {
-                GoogleTranslator().translate(combinedText, targetLang, actualSource)
-            } catch (e: Exception) {
-                LogBus.log(TAG, "통번역 예외: ${e.message}")
-                ""
-            }
-
-            if (combinedTrans.isBlank()) {
-                LogBus.log(TAG, "통번역 실패 → 개별 번역 폴백")
-                val g = GoogleTranslator()
-                rawTexts.forEachIndexed { i, (s, e, t) ->
-                    val tr = try { g.translate(t, targetLang, actualSource) } catch (ex: Exception) { "" }
-                    collected.add(Segment(s, e, t, tr))
-                    onProgress(Progress("translate", (i + 1) * 100 / rawTexts.size, "번역 ${i + 1}/${rawTexts.size}", "google"))
-                }
-            } else {
-                val parts = combinedTrans.split(SEP).map { it.trim() }
-                if (parts.size == rawTexts.size) {
-                    rawTexts.forEachIndexed { i, (s, e, t) ->
-                        collected.add(Segment(s, e, t, parts[i]))
-                    }
-                    LogBus.log(TAG, "통번역 성공: ${parts.size}개 매칭")
-                } else {
-                    LogBus.log(TAG, "세그먼트 수 불일치: 원본 ${rawTexts.size}, 번역 ${parts.size}")
-                    var pi = 0
-                    rawTexts.forEachIndexed { i, (s, e, t) ->
-                        val remainSegs = rawTexts.size - i
-                        val remainParts = parts.size - pi
-                        if (remainSegs <= 0 || pi >= parts.size) {
-                            collected.add(Segment(s, e, t, ""))
-                        } else {
-                            val take = if (remainSegs == 1) remainParts else maxOf(1, remainParts / remainSegs)
-                            val chunk = parts.subList(pi, minOf(pi + take, parts.size)).joinToString(" ")
-                            pi += take
-                            collected.add(Segment(s, e, t, chunk))
-                        }
-                    }
-                }
-            }
+            LogBus.log(TAG, "★★★ 번역 완료: ${successCount.get()}/$total 성공 (%.1f초) ★★★".format(elapsedTotal))
         }
 
         // ---------- 병합 ----------
-        val merged = mergeSegments(collected)
+        val merged = mergeSegments(collected).sortedBy { it.startMs }
         LogBus.log(TAG, "병합 후: ${merged.size} 세그먼트")
 
         merged.forEach { onSegment(it) }
@@ -396,16 +341,10 @@ object SubtitlePipeline {
         val sb = StringBuilder()
         segments.forEachIndexed { i, seg ->
             sb.append(i + 1).append('\n')
-            sb.append(formatTime(seg.startMs)).append(" --> ").append(formatTime(seg.endMs)).append('\n')
+            sb.append(SrtUtils.formatTime(seg.startMs)).append(" --> ").append(SrtUtils.formatTime(seg.endMs)).append('\n')
             sb.append(if (seg.translated.isNotBlank()) seg.translated else seg.original).append('\n').append('\n')
         }
         file.writeText(sb.toString())
-    }
-
-    private fun formatTime(ms: Long): String {
-        val h = ms / 3_600_000; val m = (ms % 3_600_000) / 60_000
-        val s = (ms % 60_000) / 1000; val msec = ms % 1000
-        return "%02d:%02d:%02d,%03d".format(h, m, s, msec)
     }
 
     // ================== URL 스트리밍 (첫 청크 즉시 재생) ==================
@@ -429,6 +368,8 @@ object SubtitlePipeline {
             onProgress(Progress("cache", 100, "캐시된 자막 로드", "cache"))
             val srt = SubtitleCache.read(context, url, targetLang)
             if (srt != null) {
+                // 저장된 스트림 정보가 있으면 재생 URL 을 복원한다.
+                SubtitleCache.readMeta(context, url, targetLang)?.let { onStreamInfo(it) }
                 SubtitleCache.parseSrt(srt).forEach { onSegmentReady(it) }
                 onPlayableReady()
                 return@withContext SubtitleCache.srtFile(context, url, targetLang)
@@ -455,7 +396,7 @@ object SubtitlePipeline {
         // 다운로드
         onProgress(Progress("download", 0, "다운로드 시작..."))
         val audioFile = StreamDownloader.download(context, audioUrl, "url_input", ext) { p ->
-            onProgress(Progress("download", (p * 100).toInt(), "다운로드 ${(p*100).toInt()}%"))
+            onProgress(Progress("download", (p * 100).toInt(), "다운로드 ${(p * 100).toInt()}%"))
         }
         if (audioFile == null) {
             onProgress(Progress("error", 0, "다운로드 실패"))
@@ -475,54 +416,48 @@ object SubtitlePipeline {
         }
         onProgress(Progress("decode", 100, "디코딩 완료"))
 
-        // ===== Groq 청크별 STT + 번역 (스트리밍) =====
+        // ===== 로컬 Whisper 모델: 스트리밍 대신 전체 처리 (기존에는 조용히 실패했다) =====
         if (!model.isCloud) {
-            LogBus.log(TAG, "스트리밍은 Groq 전용. 로컬 모델은 전체 처리.")
-            return@withContext null
+            LogBus.log(TAG, "로컬 모델 → 전체 처리 후 자막 재생")
+            if (info.videoUrl != null) onPlayableReady()
+            val srt = runWhisperAndSrt_Internal(
+                context, wavFile, model, sourceLang, targetLang,
+                onProgress, onSegmentReady, url, onLanguageDetected
+            )
+            if (srt != null) SubtitleCache.writeMeta(context, url, targetLang, info)
+            return@withContext srt
         }
 
         val collected = mutableListOf<Segment>()
-        val translatorReady = TexTraTranslator.isConfigured()
         val allSegmentsLock = Object()
-        var detectedLang: String? = null
-        var playableTriggered = false
+        val detectedLangRef = AtomicReference<String?>(null)
+        val playableTriggered = AtomicReference(false)
 
-        val groqResult = GroqStt.transcribe(
+        val langHandler: (String) -> Unit = { lang ->
+            detectedLangRef.compareAndSet(null, lang)
+            onLanguageDetected(lang)
+        }
+
+        GroqStt.transcribe(
             wavFile = wavFile,
             language = sourceLang,
             firstChunkMaxBytes = 2 * 1024 * 1024,     // 첫 청크 ~1분
             chunkMaxBytes = 15 * 1024 * 1024,          // 이후 ~8분
+            onLanguageDetected = langHandler,
             onChunkComplete = { segments, chunkIdx, total ->
                 LogBus.log(TAG, "▶ 청크 ${chunkIdx + 1}/$total 세그먼트 ${segments.size}개 도착")
-
-                // 언어 정규화
-                fun normalizeLang(lang: String): String = when (lang.lowercase()) {
-                    "japanese", "ja", "jp" -> "ja"
-                    "korean", "ko", "kr" -> "ko"
-                    "english", "en" -> "en"
-                    "chinese", "zh", "cn" -> "zh"
-                    "spanish", "es" -> "es"
-                    "latin", "la", "unknown", "und", "" -> "auto"
-                    else -> lang.lowercase().take(2)
-                }
-                val actualSource = if (sourceLang != "auto") normalizeLang(sourceLang)
-                                   else normalizeLang(detectedLang ?: "ja")
+                val actualSource = SubtitleTextUtils.resolveSourceLang(sourceLang, detectedLangRef.get())
 
                 // 각 세그먼트 번역 + 콜백
                 segments.forEach { seg ->
-                    val tr = try {
-                        if (translatorReady) TexTraTranslator.translate(seg.text, targetLang, actualSource) ?: ""
-                        else GoogleTranslator().translate(seg.text, targetLang, actualSource)
-                    } catch (e: Exception) { "" }
-
+                    val tr = Translator.translate(seg.text, targetLang, actualSource)
                     val finalSeg = Segment(seg.startMs, seg.endMs, seg.text, tr)
                     synchronized(allSegmentsLock) { collected.add(finalSeg) }
                     onSegmentReady(finalSeg)
                 }
 
                 // 첫 청크 완료 → 재생 시작
-                if (!playableTriggered && chunkIdx == 0) {
-                    playableTriggered = true
+                if (playableTriggered.compareAndSet(false, true) && chunkIdx == 0) {
                     LogBus.log(TAG, "★★★ 첫 청크 준비 완료 → 재생 시작 ★★★")
                     onPlayableReady()
                 }
@@ -533,14 +468,15 @@ object SubtitlePipeline {
         )
 
         // 최종 SRT 저장
-        val finalSegments = synchronized(allSegmentsLock) { collected.toList() }
+        val finalSegments = synchronized(allSegmentsLock) { collected.toList() }.sortedBy { it.startMs }
         val srtFile = File(AudioPaths.subtitleDir(context), "test_${targetLang}.srt")
         writeSrt(srtFile, finalSegments)
         LogBus.log(TAG, "SRT 저장: ${srtFile.absolutePath} (${finalSegments.size}개)")
 
         SubtitleCache.write(context, url, targetLang, srtFile.readText())
+        SubtitleCache.writeMeta(context, url, targetLang, info)
 
-        if (!playableTriggered) {
+        if (playableTriggered.compareAndSet(false, true)) {
             onPlayableReady()  // 실패한 경우라도 재생은 시작
         }
 
@@ -574,7 +510,7 @@ object SubtitlePipeline {
             onProgress(Progress("error", 0, "파일 복사 실패"))
             return@withContext null
         }
-        onProgress(Progress("copy", 100, "복사 완료 (${inputFile.length()/1024}KB)"))
+        onProgress(Progress("copy", 100, "복사 완료 (${inputFile.length() / 1024}KB)"))
 
         // 2. WAV 디코딩 (STT용)
         onProgress(Progress("decode", 0, "오디오 디코딩 중..."))
@@ -586,7 +522,7 @@ object SubtitlePipeline {
             onProgress(Progress("error", 0, "디코딩 실패"))
             return@withContext null
         }
-        onProgress(Progress("decode", 100, "디코딩 완료 (${wavFile.length()/1024}KB)"))
+        onProgress(Progress("decode", 100, "디코딩 완료 (${wavFile.length() / 1024}KB)"))
 
         // 3. 모델 분기
         if (!model.isCloud) {
@@ -602,44 +538,33 @@ object SubtitlePipeline {
         // 4. Groq 스트리밍
         val collected = mutableListOf<Segment>()
         val lock = Object()
-        var detectedLang: String? = null
-        var playableTriggered = false
-        val translatorReady = TexTraTranslator.isConfigured()
+        val detectedLangRef = AtomicReference<String?>(null)
+        val playableTriggered = AtomicReference(false)
 
-        fun normalizeLang(lang: String): String = when (lang.lowercase()) {
-            "japanese", "ja", "jp" -> "ja"
-            "korean", "ko", "kr" -> "ko"
-            "english", "en" -> "en"
-            "chinese", "zh", "cn" -> "zh"
-            "spanish", "es" -> "es"
-            "latin", "la", "unknown", "und", "" -> "auto"
-            else -> lang.lowercase().take(2)
+        val langHandler: (String) -> Unit = { lang ->
+            detectedLangRef.compareAndSet(null, lang)
+            onLanguageDetected(lang)
         }
 
-        val groqResult = GroqStt.transcribe(
+        GroqStt.transcribe(
             wavFile = wavFile,
             language = sourceLang,
             firstChunkMaxBytes = 2 * 1024 * 1024,
             chunkMaxBytes = 15 * 1024 * 1024,
+            onLanguageDetected = langHandler,
             onChunkComplete = { segments, chunkIdx, total ->
                 LogBus.log(TAG, "▶ 로컬 청크 ${chunkIdx + 1}/$total (${segments.size}개)")
 
-                val actualSource = if (sourceLang != "auto") normalizeLang(sourceLang)
-                                   else normalizeLang(detectedLang ?: "ja")
+                val actualSource = SubtitleTextUtils.resolveSourceLang(sourceLang, detectedLangRef.get())
 
                 segments.forEach { seg ->
-                    val tr = try {
-                        if (translatorReady) TexTraTranslator.translate(seg.text, targetLang, actualSource) ?: ""
-                        else GoogleTranslator().translate(seg.text, targetLang, actualSource)
-                    } catch (e: Exception) { "" }
-
+                    val tr = Translator.translate(seg.text, targetLang, actualSource)
                     val finalSeg = Segment(seg.startMs, seg.endMs, seg.text, tr)
                     synchronized(lock) { collected.add(finalSeg) }
                     onSegmentReady(finalSeg)
                 }
 
-                if (!playableTriggered && chunkIdx == 0) {
-                    playableTriggered = true
+                if (playableTriggered.compareAndSet(false, true) && chunkIdx == 0) {
                     LogBus.log(TAG, "★★★ 첫 청크 준비 → 로컬 재생 시작 ★★★")
                     onPlayableReady(inputFile.absolutePath)
                 }
@@ -649,12 +574,12 @@ object SubtitlePipeline {
             }
         )
 
-        val finalSegments = synchronized(lock) { collected.toList() }
+        val finalSegments = synchronized(lock) { collected.toList() }.sortedBy { it.startMs }
         val srtFile = File(AudioPaths.subtitleDir(context), "local_${targetLang}.srt")
         writeSrt(srtFile, finalSegments)
         LogBus.log(TAG, "SRT: ${srtFile.absolutePath} (${finalSegments.size}개)")
 
-        if (!playableTriggered) {
+        if (playableTriggered.compareAndSet(false, true)) {
             onPlayableReady(inputFile.absolutePath)
         }
 
@@ -662,7 +587,7 @@ object SubtitlePipeline {
         return@withContext srtFile
     }
 
-    // 기존 runWhisperAndSrt 를 internal 로 노출 (streaming 함수에서 호출)
+    // 로컬 Whisper 전용 전체 처리 (스트리밍 함수에서 호출)
     private suspend fun runWhisperAndSrt_Internal(
         context: Context,
         wavFile: File,
@@ -674,12 +599,15 @@ object SubtitlePipeline {
         cacheSourceKey: String?,
         onLanguageDetected: (String) -> Unit
     ): File? {
-        // 기존 runWhisperAndSrt 와 동일 (로컬 Whisper 전용)
         if (!WhisperModelDownloader.isInstalled(context, model)) {
             onProgress(Progress("error", 0, "모델 미설치"))
             return null
         }
-        val cachedModel = WhisperModelStorage.copyToCache(context, model) ?: return null
+        val cachedModel = WhisperModelStorage.copyToCache(context, model)
+        if (cachedModel == null) {
+            onProgress(Progress("error", 0, "모델 캐시 복사 실패"))
+            return null
+        }
 
         val rawTexts = mutableListOf<Triple<Long, Long, String>>()
         var detectedLang: String? = null
@@ -711,7 +639,10 @@ object SubtitlePipeline {
                     }
                 }
             )
-        } catch (e: Exception) { false }
+        } catch (e: Exception) {
+            LogBus.log(TAG, "STT 예외: ${e.message}")
+            false
+        }
 
         if (!sttOk) { onProgress(Progress("error", 0, "STT 실패")); return null }
         while (true) {
@@ -720,38 +651,26 @@ object SubtitlePipeline {
         }
 
         // 번역
-        fun normalizeLang(lang: String): String = when (lang.lowercase()) {
-            "japanese", "ja", "jp" -> "ja"
-            "korean", "ko", "kr" -> "ko"
-            "english", "en" -> "en"
-            "chinese", "zh", "cn" -> "zh"
-            else -> lang.lowercase().take(2)
-        }
-        val actualSource = if (sourceLang != "auto") normalizeLang(sourceLang)
-                           else normalizeLang(detectedLang ?: "ja")
+        val actualSource = SubtitleTextUtils.resolveSourceLang(sourceLang, detectedLang)
 
-        val translatorReady = TexTraTranslator.isConfigured()
         val collected = mutableListOf<Segment>()
-
+        val total = rawTexts.size
         rawTexts.forEachIndexed { i, (s, e, t) ->
-            val tr = try {
-                if (translatorReady) TexTraTranslator.translate(t, targetLang, actualSource) ?: ""
-                else GoogleTranslator().translate(t, targetLang, actualSource)
+            val tr = if (targetLang == actualSource) t else try {
+                Translator.translate(t, targetLang, actualSource)
             } catch (ex: Exception) { "" }
             val seg = Segment(s, e, t, tr)
             collected.add(seg)
             onSegment(seg)
-            onProgress(Progress("translate", (i+1)*100/rawTexts.size, "번역 ${i+1}/${rawTexts.size}", "textra"))
+            onProgress(Progress("translate", (i + 1) * 100 / total.coerceAtLeast(1), "번역 ${i + 1}/${total}", if (TexTraTranslator.isConfigured()) "textra" else "google"))
         }
 
         val srtFile = File(AudioPaths.subtitleDir(context), "local_${targetLang}.srt")
-        writeSrt(srtFile, collected)
+        writeSrt(srtFile, collected.sortedBy { it.startMs })
+        if (cacheSourceKey != null) {
+            SubtitleCache.write(context, cacheSourceKey, targetLang, srtFile.readText())
+        }
         onProgress(Progress("done", 100, "완료: ${collected.size} 세그먼트"))
         return srtFile
     }
-
 }
-
-// ============================================================================
-// 아래 함수는 SubtitlePipeline object 안에 추가해야 함 (별도 함수 아님)
-// ============================================================================

@@ -82,6 +82,7 @@ static void kotlin_log(JNIEnv *env, jobject cb, jmethodID m, const char *msg) {
     if (!cb || !m) return;
     jstring jmsg = env->NewStringUTF(msg);
     env->CallVoidMethod(cb, m, jmsg);
+    if (env->ExceptionCheck()) env->ExceptionClear();
     env->DeleteLocalRef(jmsg);
 }
 
@@ -139,6 +140,7 @@ static void new_segment_callback(whisper_context *ctx, whisper_state *,
         jstring jtext = env->NewStringUTF(text ? text : "");
         env->CallVoidMethod(holder->callback, holder->onSegment,
                             (jlong)(t0 * 10), (jlong)(t1 * 10), jtext);
+        if (env->ExceptionCheck()) env->ExceptionClear();
         env->DeleteLocalRef(jtext);
     }
 
@@ -253,11 +255,13 @@ Java_com_mdkdw1_splayer_WhisperBridge_nativeTranscribe(
         if (holder.onLanguage && langId >= 0) {
             jstring jlang = env->NewStringUTF(langStr2);
             env->CallVoidMethod(holder.callback, holder.onLanguage, jlang);
+            if (env->ExceptionCheck()) env->ExceptionClear();
             env->DeleteLocalRef(jlang);
         }
     }
 
     env->CallVoidMethod(holder.callback, holder.onComplete);
+    if (env->ExceptionCheck()) env->ExceptionClear();
     env->ReleaseStringUTFChars(wavPath, path);
     env->ReleaseStringUTFChars(lang, langStr);
     env->DeleteGlobalRef(holder.callback);

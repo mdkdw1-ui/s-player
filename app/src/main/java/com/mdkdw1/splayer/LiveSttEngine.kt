@@ -13,6 +13,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.sqrt
 
 /**
@@ -43,17 +44,19 @@ class LiveSttEngine(
     }
 
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
-    private val googleTranslator = GoogleTranslator()
 
-    private val httpClient = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
-        .writeTimeout(30, TimeUnit.SECONDS)
-        .build()
+    private val httpClient: OkHttpClient by lazy {
+        HttpClient.newBuilder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .writeTimeout(30, TimeUnit.SECONDS)
+            .build()
+    }
 
     private data class Utterance(val samples: FloatArray, val sampleRate: Int)
 
     private val queue = Channel<Utterance>(capacity = 8)
+    private val droppedCount = AtomicLong(0)
 
     private val bufferLock = Any()
     private val sampleBuffer = ArrayList<Float>(48000 * 6)
@@ -108,7 +111,11 @@ class LiveSttEngine(
         }
 
         toFlush?.let {
-            queue.trySend(it)
+            val res = queue.trySend(it)
+            if (res.isFailure) {
+                val n = droppedCount.incrementAndGet()
+                if (n == 1L || n % 10L == 0L) LogBus.log(TAG, "큐 포화로 발화 ${n}개 건너뜀")
+            }
         }
     }
 
@@ -159,17 +166,7 @@ class LiveSttEngine(
         val translated = if (srcLang != "auto" && srcLang == tgtLang) {
             cleaned
         } else {
-            val fromTexTra = if (TexTraTranslator.isConfigured()) {
-                try {
-                    TexTraTranslator.translate(cleaned, tgtLang, if (srcLang == "auto") "ja" else srcLang)
-                } catch (_: Exception) { null }
-            } else null
-
-            if (!fromTexTra.isNullOrBlank()) {
-                fromTexTra
-            } else {
-                googleTranslator.translate(cleaned, tgtLang, srcLang).ifBlank { cleaned }
-            }
+            Translator.translate(cleaned, tgtLang, srcLang).ifBlank { cleaned }
         }
 
         // 3) 인앱 & 플로팅 자막 최종 갱신
@@ -180,40 +177,45 @@ class LiveSttEngine(
     }
 
     private fun callGroqWhisper(wavBytes: ByteArray, language: String, apiKey: String): String? {
-        return try {
-            val bodyBuilder = MultipartBody.Builder()
-                .setType(MultipartBody.FORM)
-                .addFormDataPart(
-                    "file",
-                    "live.wav",
-                    wavBytes.toRequestBody("audio/wav".toMediaType())
-                )
-                .addFormDataPart("model", MODEL)
-                .addFormDataPart("response_format", "json")
-                .addFormDataPart("temperature", "0")
+        val bodyBuilder = MultipartBody.Builder()
+            .setType(MultipartBody.FORM)
+            .addFormDataPart(
+                "file",
+                "live.wav",
+                wavBytes.toRequestBody("audio/wav".toMediaType())
+            )
+            .addFormDataPart("model", MODEL)
+            .addFormDataPart("response_format", "json")
+            .addFormDataPart("temperature", "0")
 
-            if (language != "auto") {
-                bodyBuilder.addFormDataPart("language", language)
-            }
-
-            val req = Request.Builder()
-                .url(GROQ_ENDPOINT)
-                .header("Authorization", "Bearer $apiKey")
-                .post(bodyBuilder.build())
-                .build()
-
-            httpClient.newCall(req).execute().use { resp ->
-                val body = resp.body?.string() ?: ""
-                if (!resp.isSuccessful) {
-                    LogBus.log(TAG, "Groq HTTP ${resp.code}: ${body.take(120)}")
-                    return null
-                }
-                JSONObject(body).optString("text", "")
-            }
-        } catch (e: Exception) {
-            LogBus.log(TAG, "Groq 예외: ${e.message}")
-            null
+        if (language != "auto") {
+            bodyBuilder.addFormDataPart("language", language)
         }
+
+        val req = Request.Builder()
+            .url(GROQ_ENDPOINT)
+            .header("Authorization", "Bearer $apiKey")
+            .post(bodyBuilder.build())
+            .build()
+
+        // 일시적 네트워크 오류는 한 번 재시도
+        for (attempt in 0..1) {
+            try {
+                httpClient.newCall(req).execute().use { resp ->
+                    val body = resp.body?.string() ?: ""
+                    if (!resp.isSuccessful) {
+                        LogBus.log(TAG, "Groq HTTP ${resp.code}: ${body.take(120)}")
+                        if (resp.code in 500..599 && attempt == 0) return@use
+                        return null
+                    }
+                    return JSONObject(body).optString("text", "")
+                }
+            } catch (e: Exception) {
+                LogBus.log(TAG, "Groq 예외: ${e.message}")
+                if (attempt == 1) return null
+            }
+        }
+        return null
     }
 
     private fun isHallucination(text: String): Boolean {

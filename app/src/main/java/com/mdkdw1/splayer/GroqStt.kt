@@ -1,6 +1,5 @@
 package com.mdkdw1.splayer
 
-import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -15,7 +14,9 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.asRequestBody
 import org.json.JSONObject
 import java.io.File
+import java.io.RandomAccessFile
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 object GroqStt {
 
@@ -24,26 +25,20 @@ object GroqStt {
     private const val MODEL = "whisper-large-v3"
     private const val MAX_CHUNK_BYTES = 20 * 1024 * 1024
     private const val CONCURRENCY = 2
+    private const val MAX_ATTEMPTS = 8
 
     data class Segment(val startMs: Long, val endMs: Long, val text: String)
     data class Result(val text: String, val language: String?, val segments: List<Segment>)
 
-    // ★ 새 클라이언트 생성 함수 (DNS 캐시 초기화 목적)
-    private fun newClient(): OkHttpClient = OkHttpClient.Builder()
+    /** 재시도해도 소용없는 4xx 응답(400/401/403/404/413 등)을 즉시 중단시키기 위한 예외. */
+    private class NonRetryableHttpException(val code: Int, val bodySnippet: String) :
+        Exception("HTTP $code")
+
+    private fun freshClient(): OkHttpClient = HttpClient.newBuilder()
         .connectTimeout(30, TimeUnit.SECONDS)
         .readTimeout(300, TimeUnit.SECONDS)
         .writeTimeout(120, TimeUnit.SECONDS)
-        .retryOnConnectionFailure(true)
-        .dns(object : okhttp3.Dns {
-            override fun lookup(hostname: String): List<java.net.InetAddress> {
-                val addrs = java.net.InetAddress.getAllByName(hostname)
-                val ipv4 = addrs.filterIsInstance<java.net.Inet4Address>()
-                return if (ipv4.isNotEmpty()) ipv4 else addrs.toList()
-            }
-        })
         .build()
-
-    private val client = newClient()
 
     suspend fun transcribe(
         wavFile: File,
@@ -51,6 +46,7 @@ object GroqStt {
         firstChunkMaxBytes: Int = 2 * 1024 * 1024,   // 첫 청크 최대 2MB (약 1분)
         chunkMaxBytes: Int = 15 * 1024 * 1024,       // 이후 청크 15MB (약 8분)
         onChunkComplete: (suspend (segments: List<Segment>, chunkIndex: Int, totalChunks: Int) -> Unit)? = null,
+        onLanguageDetected: (String) -> Unit = {},
         onProgress: (Int) -> Unit = {}
     ): Result? = withContext(Dispatchers.IO) {
         val apiKey = BuildConfig.GROQ_API_KEY
@@ -59,17 +55,31 @@ object GroqStt {
             return@withContext null
         }
 
+        validateWav(wavFile)?.let { info ->
+            LogBus.log(TAG, "WAV: ${info.sampleRate}Hz ${info.channels}ch ${info.bitsPerSample}bit, ${wavFile.length() / 1024}KB")
+        } ?: run {
+            LogBus.log(TAG, "유효하지 않은 WAV 파일: ${wavFile.name}")
+            return@withContext null
+        }
+
         // 단일 파일
         if (wavFile.length() <= MAX_CHUNK_BYTES) {
             LogBus.log(TAG, "단일 파일 (${wavFile.length() / 1024}KB)")
-            val result = transcribeSingle(wavFile, language, 0L, onProgress)
-            // ★ 단일 파일 콜백 (스트리밍 지원)
-            if (result != null && onChunkComplete != null) {
-                try {
-                    onChunkComplete(result.segments, 0, 1)
-                    LogBus.log(TAG, "★ 단일 파일 콜백: ${result.segments.size}개 세그먼트")
-                } catch (e: Exception) {
-                    LogBus.log(TAG, "onChunkComplete 예외: ${e.message}")
+            val result = try {
+                transcribeSingle(wavFile, language, 0L, onProgress)
+            } catch (e: NonRetryableHttpException) {
+                LogBus.log(TAG, "재시도 불가(HTTP ${e.code}): ${e.bodySnippet}")
+                null
+            }
+            if (result != null) {
+                result.language?.takeIf { it.isNotBlank() }?.let { onLanguageDetected(it) }
+                if (onChunkComplete != null) {
+                    try {
+                        onChunkComplete(result.segments, 0, 1)
+                        LogBus.log(TAG, "★ 단일 파일 콜백: ${result.segments.size}개 세그먼트")
+                    } catch (e: Exception) {
+                        LogBus.log(TAG, "onChunkComplete 예외: ${e.message}")
+                    }
                 }
             }
             return@withContext result
@@ -89,6 +99,12 @@ object GroqStt {
         val semaphore = Semaphore(CONCURRENCY)
         val doneCount = java.util.concurrent.atomic.AtomicInteger(0)
         val startTime = System.currentTimeMillis()
+        val languageAnnounced = AtomicBoolean(false)
+        val announceLanguage: (String?) -> Unit = { lang ->
+            if (!lang.isNullOrBlank() && languageAnnounced.compareAndSet(false, true)) {
+                try { onLanguageDetected(lang) } catch (_: Exception) {}
+            }
+        }
 
         // ===== 첫 청크 즉시 처리 (재생 시작용) =====
         try {
@@ -96,22 +112,24 @@ object GroqStt {
             LogBus.log(TAG, "  [첫 청크] 우선 처리 시작")
             var firstResult: Result? = null
             var attempt = 0
-            val maxFirstAttempt = 8
-            while (attempt < maxFirstAttempt && firstResult == null) {
+            while (attempt < MAX_ATTEMPTS && firstResult == null) {
                 try {
                     firstResult = transcribeSingle(firstFile, language, firstOffset) {}
                     if (firstResult == null) {
                         attempt++
-                        if (attempt < maxFirstAttempt) {
-                            val waitMs = minOf(30000L, 3000L * attempt)
-                            LogBus.log(TAG, "  [첫 청크] 재시도 $attempt (대기 ${waitMs/1000}초)")
+                        if (attempt < MAX_ATTEMPTS) {
+                            val waitMs = retryWaitMs(attempt)
+                            LogBus.log(TAG, "  [첫 청크] 재시도 $attempt (대기 ${waitMs / 1000}초)")
                             delay(waitMs)
                         }
                     }
+                } catch (e: NonRetryableHttpException) {
+                    LogBus.log(TAG, "  [첫 청크] 재시도 불가(HTTP ${e.code}): ${e.bodySnippet}")
+                    break
                 } catch (e: Exception) {
                     attempt++
-                    if (attempt < maxFirstAttempt) {
-                        val waitMs = minOf(30000L, 3000L * attempt)
+                    if (attempt < MAX_ATTEMPTS) {
+                        val waitMs = retryWaitMs(attempt)
                         delay(waitMs)
                     }
                 }
@@ -121,13 +139,15 @@ object GroqStt {
             val done = doneCount.incrementAndGet()
             onProgress(done * 100 / total)
             LogBus.log(TAG, "  [첫 청크] 완료 (성공=${firstResult != null})")
-            
-            // 첫 청크 콜백 즉시
-            if (firstResult != null && onChunkComplete != null) {
-                try {
-                    onChunkComplete(firstResult.segments, 0, total)
-                } catch (e: Exception) {
-                    LogBus.log(TAG, "onChunkComplete 예외: ${e.message}")
+
+            if (firstResult != null) {
+                announceLanguage(firstResult.language)
+                if (onChunkComplete != null) {
+                    try {
+                        onChunkComplete(firstResult.segments, 0, total)
+                    } catch (e: Exception) {
+                        LogBus.log(TAG, "onChunkComplete 예외: ${e.message}")
+                    }
                 }
             }
         } catch (e: Exception) {
@@ -137,32 +157,33 @@ object GroqStt {
         // ===== 나머지 청크 병렬 =====
         try {
             coroutineScope {
-                // 인덱스 1부터 (0은 이미 처리)
                 chunks.drop(1).forEachIndexed { idx, (chunkFile, offsetMs) ->
                     val i = idx + 1
                     launch(Dispatchers.IO) {
                         semaphore.withPermit {
                             val chunkMb = chunkFile.length() / 1024 / 1024
-                            LogBus.log(TAG, "  [청크 ${i+1}/$total] 시작 (offset=${offsetMs}ms, ${chunkMb}MB)")
+                            LogBus.log(TAG, "  [청크 ${i + 1}/$total] 시작 (offset=${offsetMs}ms, ${chunkMb}MB)")
 
                             var result: Result? = null
                             var attempt = 0
-                            val maxAttempt = 8   // 3 → 8 강화
-                            while (attempt < maxAttempt && result == null) {
+                            while (attempt < MAX_ATTEMPTS && result == null) {
                                 try {
                                     result = transcribeSingle(chunkFile, language, offsetMs) {}
                                     if (result == null) {
                                         attempt++
-                                        if (attempt < maxAttempt) {
-                                            val waitMs = minOf(30000L, 3000L * attempt)
-                                            LogBus.log(TAG, "  [청크 ${i+1}] 재시도 $attempt (대기 ${waitMs/1000}초)")
+                                        if (attempt < MAX_ATTEMPTS) {
+                                            val waitMs = retryWaitMs(attempt)
+                                            LogBus.log(TAG, "  [청크 ${i + 1}] 재시도 $attempt (대기 ${waitMs / 1000}초)")
                                             delay(waitMs)
                                         }
                                     }
+                                } catch (e: NonRetryableHttpException) {
+                                    LogBus.log(TAG, "  [청크 ${i + 1}] 재시도 불가(HTTP ${e.code}): ${e.bodySnippet}")
+                                    break
                                 } catch (e: Exception) {
                                     attempt++
-                                    if (attempt < maxAttempt) {
-                                        val waitMs = minOf(30000L, 3000L * attempt)
+                                    if (attempt < MAX_ATTEMPTS) {
+                                        val waitMs = retryWaitMs(attempt)
                                         delay(waitMs)
                                     }
                                 }
@@ -170,23 +191,24 @@ object GroqStt {
 
                             chunkFile.delete()
                             results[i] = result
-                            
-                            // 청크 완료 시 실시간 콜백
-                            if (result != null && onChunkComplete != null) {
-                                try {
-                                    onChunkComplete(result.segments, i, total)
-                                } catch (e: Exception) {
-                                    LogBus.log(TAG, "onChunkComplete 예외: ${e.message}")
+
+                            if (result != null) {
+                                announceLanguage(result.language)
+                                if (onChunkComplete != null) {
+                                    try {
+                                        onChunkComplete(result.segments, i, total)
+                                    } catch (e: Exception) {
+                                        LogBus.log(TAG, "onChunkComplete 예외: ${e.message}")
+                                    }
                                 }
                             }
-                            
+
                             val done = doneCount.incrementAndGet()
                             val elapsed = System.currentTimeMillis() - startTime
                             val eta = if (done > 0) (elapsed * (total - done) / done) / 1000 else 0
 
                             onProgress(done * 100 / total)
                             LogBus.log(TAG, "  [청크 $done/$total] 완료 (성공=${result != null}, 남은 ${eta}초)")
-                            delay(300)
                         }
                     }
                 }
@@ -207,7 +229,7 @@ object GroqStt {
                 if (detectedLang == null) detectedLang = r.language
                 fullText.append(r.text).append(" ")
             } else {
-                LogBus.log(TAG, "  청크 ${i+1} 최종 실패")
+                LogBus.log(TAG, "  청크 ${i + 1} 최종 실패")
             }
         }
 
@@ -217,8 +239,10 @@ object GroqStt {
 
         if (allSegments.isEmpty()) return@withContext null
 
-        Result(fullText.toString().trim(), detectedLang, allSegments)
+        Result(fullText.toString().trim(), detectedLang, allSegments.sortedBy { it.startMs })
     }
+
+    private fun retryWaitMs(attempt: Int): Long = minOf(30000L, 3000L * attempt)
 
     private suspend fun transcribeSingle(
         wavFile: File,
@@ -227,6 +251,7 @@ object GroqStt {
         onProgress: (Int) -> Unit
     ): Result? = withContext(Dispatchers.IO) {
         val apiKey = BuildConfig.GROQ_API_KEY
+        var attemptClient: OkHttpClient? = null
         try {
             onProgress(5)
             val bodyBuilder = MultipartBody.Builder()
@@ -248,12 +273,17 @@ object GroqStt {
                 .build()
 
             onProgress(20)
-            val attemptClient = newClient()   // ★ 매번 새 클라이언트 (DNS 캐시 초기화)
-            attemptClient.newCall(request).execute().use { resp ->
+            // 요청마다 새 클라이언트(Android DNS 캐시 초기화 목적). 응답 후 반드시 releaseClient 로 정리한다.
+            val client = freshClient()
+            attemptClient = client
+            client.newCall(request).execute().use { resp ->
                 onProgress(80)
                 val bodyStr = resp.body?.string() ?: ""
                 if (!resp.isSuccessful) {
                     LogBus.log(TAG, "HTTP ${resp.code}: ${bodyStr.take(200)}")
+                    if (resp.code in 400..499 && resp.code != 408 && resp.code != 429) {
+                        throw NonRetryableHttpException(resp.code, bodyStr.take(160))
+                    }
                     return@withContext null
                 }
 
@@ -278,7 +308,6 @@ object GroqStt {
                         val end = s.optDouble("end", 0.0)
                         val segText = s.optString("text", "").trim()
 
-                        // 환각 조건 (엄격하게 - 노이즈만 제거)
                         val isHallucination =
                             noSpeech > 0.9 ||                          // 무음 확률 극히 높음만
                             avgLogprob < -2.5 ||                       // 신뢰도 극히 낮음만
@@ -297,93 +326,81 @@ object GroqStt {
 
                 // 2) Word-level 데이터로 세그먼트 재구성 (더 정확)
                 val wordsArr = json.optJSONArray("words")
+                var wordsUsed = false
                 if (wordsArr != null && wordsArr.length() > 0) {
-                    data class W(val start: Double, val end: Double, val text: String)
-                    val words = mutableListOf<W>()
+                    val words = mutableListOf<GroqParser.TimedWord>()
                     for (i in 0 until wordsArr.length()) {
                         val w = wordsArr.getJSONObject(i)
                         val ws = w.optDouble("start", 0.0)
                         val we = w.optDouble("end", 0.0)
                         val wt = w.optString("word", "")
                         if (wt.isNotBlank() && we > ws) {
-                            words.add(W(ws, we, wt))
+                            words.add(GroqParser.TimedWord(ws, we, wt))
                         }
                     }
-
-                    // 무음 간격 기준으로 그룹핑 (0.4초 이상 갭이면 새 자막)
-                    val GAP_THRESHOLD = 0.4
-                    val MAX_SEGMENT_DURATION = 6.0   // 최대 6초
-
-                    var curStart = words[0].start
-                    var curEnd = words[0].end
-                    val curText = StringBuilder(words[0].text)
-
-                    for (i in 1 until words.size) {
-                        val w = words[i]
-                        val gap = w.start - curEnd
-                        val segDuration = curEnd - curStart
-
-                        if (gap > GAP_THRESHOLD || segDuration > MAX_SEGMENT_DURATION) {
-                            // 새 세그먼트
-                            val startMs = (curStart * 1000).toLong() + offsetMs
-                            val endMs = (curEnd * 1000).toLong() + offsetMs
-                            val txt = curText.toString().trim()
-                            if (txt.isNotEmpty()) {
-                                segments.add(Segment(startMs, endMs, txt))
-                            }
-                            curStart = w.start
-                            curEnd = w.end
-                            curText.clear()
-                            curText.append(w.text)
-                        } else {
-                            curEnd = w.end
-                            curText.append(w.text)
-                        }
+                    if (words.isNotEmpty()) {
+                        // 세그먼트 배열이 있으면 환각 필터를 통과한 구간의 단어만 사용한다.
+                        val allowed = if (segsArr != null) filteredSegments else null
+                        val grouped = GroqParser.groupWords(words, offsetMs, allowed)
+                        grouped.forEach { segments.add(Segment(it.startMs, it.endMs, it.text)) }
+                        LogBus.log(TAG, "  Word-based 재구성: ${words.size}단어 → ${segments.size}세그먼트")
+                        wordsUsed = true
                     }
-                    // 마지막 세그먼트
-                    val startMs = (curStart * 1000).toLong() + offsetMs
-                    val endMs = (curEnd * 1000).toLong() + offsetMs
-                    val txt = curText.toString().trim()
-                    if (txt.isNotEmpty()) {
-                        segments.add(Segment(startMs, endMs, txt))
-                    }
-
-                    LogBus.log(TAG, "  Word-based 재구성: ${words.size}단어 → ${segments.size}세그먼트")
-                } else if (filteredSegments.isNotEmpty()) {
-                    // Word 데이터 없으면 세그먼트 기반 (필터만 적용)
-                    val segsArr2 = json.optJSONArray("segments")
-                    if (segsArr2 != null) {
-                        for (i in 0 until segsArr2.length()) {
-                            val s = segsArr2.getJSONObject(i)
-                            val start = s.optDouble("start", 0.0)
-                            val end = s.optDouble("end", 0.0)
-                            val t = s.optString("text", "").trim()
-                            if (t.isNotEmpty() && filteredSegments.any { it.first == start }) {
-                                segments.add(Segment(
-                                    (start * 1000).toLong() + offsetMs,
-                                    (end * 1000).toLong() + offsetMs,
-                                    t
-                                ))
+                }
+                if (!wordsUsed) {
+                    if (filteredSegments.isNotEmpty()) {
+                        // Word 데이터 없으면 세그먼트 기반 (필터만 적용)
+                        val segsArr2 = json.optJSONArray("segments")
+                        if (segsArr2 != null) {
+                            for (i in 0 until segsArr2.length()) {
+                                val s = segsArr2.getJSONObject(i)
+                                val start = s.optDouble("start", 0.0)
+                                val end = s.optDouble("end", 0.0)
+                                val t = s.optString("text", "").trim()
+                                val passed = filteredSegments.any { kotlin.math.abs(it.first - start) < 1e-6 }
+                                if (t.isNotEmpty() && passed) {
+                                    segments.add(Segment(
+                                        (start * 1000).toLong() + offsetMs,
+                                        (end * 1000).toLong() + offsetMs,
+                                        t
+                                    ))
+                                }
                             }
                         }
+                    } else if (segsArr == null && text.isNotBlank()) {
+                        segments.add(Segment(offsetMs, offsetMs, text))
                     }
-                } else if (text.isNotBlank()) {
-                    segments.add(Segment(offsetMs, offsetMs, text))
                 }
 
                 onProgress(100)
                 Result(text, detectedLang, segments)
             }
+        } catch (e: NonRetryableHttpException) {
+            throw e
         } catch (e: Exception) {
             LogBus.log(TAG, "예외: ${e.message}")
             null
+        } finally {
+            attemptClient?.let { HttpClient.releaseClient(it) }
         }
+    }
+
+    private fun validateWav(input: File): WavHeader.Info? = try {
+        RandomAccessFile(input, "r").use { raf ->
+            WavHeader.parse(raf.length()) { pos, buf, off, len ->
+                raf.seek(pos)
+                raf.read(buf, off, len)
+            }
+        }
+    } catch (e: Exception) {
+        null
     }
 
     /**
      * WAV 파일을 스트리밍 방식으로 청크 분할.
      * - RandomAccessFile 사용 → 메모리 절약 (수 GB 파일도 OK)
      * - 첫 청크는 작게 (빠른 재생 시작용)
+     * - RIFF 청크를 실제로 순회해 data 오프셋을 찾는다 (44바이트 고정 가정 제거).
      */
     private fun splitWav(
         input: File,
@@ -394,31 +411,36 @@ object GroqStt {
         val fileSize = input.length()
         if (fileSize < 44) return emptyList()
 
-        java.io.RandomAccessFile(input, "r").use { raf ->
-            // 헤더 (44바이트) 읽기
-            val header = ByteArray(44)
-            raf.readFully(header)
-
-            val sampleRate = readIntLE(header, 24)
-            val channels = readShortLE(header, 22)
-            val bitsPerSample = readShortLE(header, 34)
-            val bytesPerSecond = sampleRate * channels * bitsPerSample / 8
-
+        RandomAccessFile(input, "r").use { raf ->
+            val info = WavHeader.parse(fileSize) { pos, buf, off, len ->
+                raf.seek(pos)
+                raf.read(buf, off, len)
+            }
+            if (info == null) {
+                LogBus.log(TAG, "WAV 헤더 파싱 실패")
+                return emptyList()
+            }
+            val sampleRate = info.sampleRate
+            val channels = info.channels
+            val bitsPerSample = info.bitsPerSample
+            val bytesPerSecond = info.bytesPerSecond
             if (bytesPerSecond <= 0) {
                 LogBus.log(TAG, "WAV 헤더 이상: sr=$sampleRate, ch=$channels, bps=$bitsPerSample")
                 return emptyList()
             }
 
-            LogBus.log(TAG, "WAV: ${sampleRate}Hz ${channels}ch ${bitsPerSample}bit, ${fileSize/1024}KB")
-
-            var dataOffset = 44L
+            val dataStart = info.dataOffset
+            val dataEnd = info.dataOffset + info.dataSize
+            var dataOffset = dataStart
             var chunkIdx = 0
             val buf = ByteArray(256 * 1024)  // 256KB 버퍼
 
-            while (dataOffset < fileSize) {
+            while (dataOffset < dataEnd) {
                 val maxBytes = if (chunkIdx == 0) firstMaxBytes else restMaxBytes
                 val chunkDataMax = (maxBytes - 44).toLong()
-                val actualSize = minOf(chunkDataMax, fileSize - dataOffset).toInt()
+                if (chunkDataMax <= 0) break
+                val actualSize = minOf(chunkDataMax, dataEnd - dataOffset).toInt()
+                if (actualSize <= 0) break
 
                 val outFile = File(input.parentFile, "${input.nameWithoutExtension}_chunk$chunkIdx.wav")
 
@@ -438,13 +460,13 @@ object GroqStt {
                     }
                 }
 
-                val offsetMs = ((dataOffset - 44) * 1000L) / bytesPerSecond
+                val offsetMs = ((dataOffset - dataStart) * 1000L) / bytesPerSecond
                 out.add(outFile to offsetMs)
 
                 dataOffset += actualSize
                 chunkIdx++
 
-                LogBus.log(TAG, "  청크 $chunkIdx: ${actualSize/1024}KB, offset=${offsetMs}ms")
+                LogBus.log(TAG, "  청크 $chunkIdx: ${actualSize / 1024}KB, offset=${offsetMs}ms")
             }
         }
 
@@ -484,13 +506,4 @@ object GroqStt {
         arr[offset] = (v and 0xFF).toByte()
         arr[offset + 1] = ((v ushr 8) and 0xFF).toByte()
     }
-
-    private fun readIntLE(arr: ByteArray, offset: Int): Int =
-        (arr[offset].toInt() and 0xFF) or
-        ((arr[offset + 1].toInt() and 0xFF) shl 8) or
-        ((arr[offset + 2].toInt() and 0xFF) shl 16) or
-        ((arr[offset + 3].toInt() and 0xFF) shl 24)
-
-    private fun readShortLE(arr: ByteArray, offset: Int): Int =
-        (arr[offset].toInt() and 0xFF) or ((arr[offset + 1].toInt() and 0xFF) shl 8)
 }

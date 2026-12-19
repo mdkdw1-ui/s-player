@@ -6,9 +6,11 @@ import android.net.Uri
 import android.os.Build
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 enum class PlayerMode { LOCAL, WEBVIEW }
@@ -144,6 +146,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     private val _detectedLang = MutableStateFlow<String?>(null)
     val detectedLang: StateFlow<String?> = _detectedLang
 
+    @Volatile
     private var pipeline: TranslationPipeline? = null
 
     // 세그먼트 버퍼
@@ -167,13 +170,18 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
     // ============ Whisper 모델 ============
     fun refreshWhisperStatus() {
-        val m = _whisperModel.value.model
+        val status = _whisperModel.value
+        val m = status.model
         val installed = if (m.isCloud) true else WhisperModelDownloader.isInstalled(getApplication(), m)
-        _whisperModel.value = _whisperModel.value.copy(installed = installed, error = null)
+        _whisperModel.update { it.copy(installed = installed, error = null) }
     }
 
     fun selectWhisperModel(model: WhisperModel) {
-        _whisperModel.value = _whisperModel.value.copy(model = model, progress = 0f, error = null)
+        if (_whisperModel.value.downloading) {
+            LogBus.log("VM", "다운로드 중에는 모델을 변경할 수 없음")
+            return
+        }
+        _whisperModel.update { it.copy(model = model, progress = 0f, error = null) }
         refreshWhisperStatus()
     }
 
@@ -184,15 +192,19 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         if (_whisperModel.value.downloading) return
-        _whisperModel.value = _whisperModel.value.copy(downloading = true, progress = 0f, error = null)
+        _whisperModel.update { it.copy(downloading = true, progress = 0f, error = null) }
         viewModelScope.launch {
-            val ok = WhisperModelDownloader.download(getApplication(), m) { p ->
-                _whisperModel.value = _whisperModel.value.copy(progress = p)
+            val ok = try {
+                WhisperModelDownloader.download(getApplication(), m) { p ->
+                    _whisperModel.update { if (it.model == m) it.copy(progress = p.coerceIn(0f, 1f)) else it }
+                }
+            } catch (e: Exception) {
+                LogBus.log("VM", "모델 다운로드 예외: ${e.message}")
+                false
             }
-            if (ok) {
-                _whisperModel.value = _whisperModel.value.copy(downloading = false, installed = true, progress = 1f)
-            } else {
-                _whisperModel.value = _whisperModel.value.copy(downloading = false, error = "다운로드 실패")
+            _whisperModel.update {
+                if (ok) it.copy(downloading = false, installed = true, progress = 1f, error = null)
+                else it.copy(downloading = false, error = it.error ?: "다운로드 실패")
             }
         }
     }
@@ -207,18 +219,20 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun addSegment(seg: SubtitlePipeline.Segment) {
         synchronized(segmentBuffer) {
-            segmentBuffer.add(seg)
+            val sorted = SubtitleTextUtils.insertSegmentSorted(segmentBuffer, seg)
+            segmentBuffer.clear()
+            segmentBuffer.addAll(sorted)
             val now = System.currentTimeMillis()
             if (now - lastEmitAt > emitThrottleMs) {
                 lastEmitAt = now
-                _sttState.value = _sttState.value.copy(segments = segmentBuffer.toList())
+                _sttState.update { it.copy(segments = segmentBuffer.toList()) }
             }
         }
     }
 
     private fun flushSegments() {
         synchronized(segmentBuffer) {
-            _sttState.value = _sttState.value.copy(segments = segmentBuffer.toList())
+            _sttState.update { it.copy(segments = segmentBuffer.toList()) }
         }
     }
 
@@ -247,6 +261,8 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun addHistory(url: String, title: String = "") {
+        val current = _history.value
+        if (current.firstOrNull()?.url == url) return   // 같은 URL 반복 갱신은 생략
         WebPrefs.addHistory(getApplication(), url, title)
         _history.value = WebPrefs.getHistory(getApplication())
     }
@@ -279,16 +295,17 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         WebPrefs.setDesktopUA(getApplication(), newVal)
         _desktopUA.value = newVal
         // WebView 재로드 트리거
-        _webViewReloadKey.value = _webViewReloadKey.value + 1
+        _webViewReloadKey.update { it + 1 }
         LogBus.log("VM", "desktopUA=$newVal")
     }
 
     fun reloadWebView() {
-        _webViewReloadKey.value = _webViewReloadKey.value + 1
+        _webViewReloadKey.update { it + 1 }
     }
 
     fun appendSubtitleSegment(seg: SubtitlePipeline.Segment) {
-        _subtitleTrack.value = _subtitleTrack.value + seg
+        // 병렬 청크 콜백이 순서와 무관하게 도착할 수 있어 시작 시간 순서를 유지한다.
+        _subtitleTrack.update { track -> SubtitleTextUtils.insertSegmentSorted(track, seg) }
     }
 
     fun clearSubtitleTrack() {
@@ -306,6 +323,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         val model = _whisperModel.value.model
         if (!model.isCloud && !_whisperModel.value.installed) {
             LogBus.log("STT", "로컬 모델 미설치")
+            _sttState.update { it.copy(stage = "error", message = "로컬 모델 미설치") }
             return
         }
 
@@ -315,36 +333,50 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         _streamingStt.value = true
 
         viewModelScope.launch(Dispatchers.IO) {
-            val srt = SubtitlePipeline.runLocalStreaming(
-                context = getApplication(),
-                sourceUri = uri,
-                model = model,
-                sourceLang = _sourceLang.value.code,
-                targetLang = "ko",
-                onProgress = { p ->
-                    _sttState.value = _sttState.value.copy(
-                        stage = p.stage, percent = p.percent, message = p.message, engine = p.engine
+            var srt: java.io.File? = null
+            var error: String? = null
+            try {
+                srt = SubtitlePipeline.runLocalStreaming(
+                    context = getApplication(),
+                    sourceUri = uri,
+                    model = model,
+                    sourceLang = _sourceLang.value.code,
+                    targetLang = "ko",
+                    onProgress = { p ->
+                        _sttState.update {
+                            it.copy(stage = p.stage, percent = p.percent, message = p.message, engine = p.engine)
+                        }
+                        LogBus.log("LOCAL-STR", "${p.stage} ${p.percent}% ${p.message}")
+                    },
+                    onSegmentReady = { seg ->
+                        appendSubtitleSegment(seg)
+                        addSegment(seg)
+                    },
+                    onPlayableReady = { localPath ->
+                        _videoUrl.value = Uri.fromFile(java.io.File(localPath)).toString()
+                        _mode.value = PlayerMode.LOCAL
+                        LogBus.log("VM", "로컬 스트리밍 재생: $localPath")
+                    },
+                    onLanguageDetected = { lang -> _detectedLang.value = lang }
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                error = e.message ?: e.javaClass.simpleName
+                LogBus.log("LOCAL-STR", "예외: $error")
+            } finally {
+                flushSegments()
+                val path = srt?.absolutePath
+                _sttState.update {
+                    it.copy(
+                        running = false,
+                        srtPath = path,
+                        stage = if (srt != null) "done" else "error",
+                        message = if (srt == null && !error.isNullOrBlank()) "오류: $error" else it.message
                     )
-                    LogBus.log("LOCAL-STR", "${p.stage} ${p.percent}% ${p.message}")
-                },
-                onSegmentReady = { seg ->
-                    appendSubtitleSegment(seg)
-                    addSegment(seg)
-                },
-                onPlayableReady = { localPath ->
-                    _videoUrl.value = "file://$localPath"
-                    _mode.value = PlayerMode.LOCAL
-                    LogBus.log("VM", "로컬 스트리밍 재생: $localPath")
-                },
-                onLanguageDetected = { lang -> _detectedLang.value = lang }
-            )
-            flushSegments()
-            _sttState.value = _sttState.value.copy(
-                running = false,
-                srtPath = srt?.absolutePath,
-                stage = if (srt != null) "done" else "error"
-            )
-            _streamingStt.value = false
+                }
+                _streamingStt.value = false
+            }
         }
     }
 
@@ -353,61 +385,79 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         val model = _whisperModel.value.model
         if (!model.isCloud && !_whisperModel.value.installed) {
             LogBus.log("STT", "로컬 모델 미설치")
+            _sttState.update { it.copy(stage = "error", message = "로컬 모델 미설치") }
             return
         }
 
         resetSegmentBuffer()
         clearSubtitleTrack()
+        _lastStreamInfo.value = null
         _sttState.value = SttState(running = true, stage = "start", percent = 0)
         _streamingStt.value = true
 
         viewModelScope.launch(Dispatchers.IO) {
-            val srt = SubtitlePipeline.runFromUrlStreaming(
-                context = getApplication(),
-                url = url,
-                model = model,
-                sourceLang = _sourceLang.value.code,
-                targetLang = "ko",
-                onProgress = { p ->
-                    _sttState.value = _sttState.value.copy(
-                        stage = p.stage, percent = p.percent, message = p.message, engine = p.engine
-                    )
-                    LogBus.log("STREAM", "${p.stage} ${p.percent}% ${p.message}")
-                },
-                onSegmentReady = { seg ->
-                    appendSubtitleSegment(seg)
-                    addSegment(seg)  // 기존 STT 결과 리스트에도 추가
-                },
-                onPlayableReady = {
-                    // Local 모드 전환 + 첫 자막과 함께 재생 시작
-                    _lastStreamInfo.value?.let { info ->
-                        val playUrl = info.videoUrl
+            var srt: java.io.File? = null
+            var error: String? = null
+            try {
+                srt = SubtitlePipeline.runFromUrlStreaming(
+                    context = getApplication(),
+                    url = url,
+                    model = model,
+                    sourceLang = _sourceLang.value.code,
+                    targetLang = "ko",
+                    onProgress = { p ->
+                        _sttState.update {
+                            it.copy(stage = p.stage, percent = p.percent, message = p.message, engine = p.engine)
+                        }
+                        LogBus.log("STREAM", "${p.stage} ${p.percent}% ${p.message}")
+                    },
+                    onSegmentReady = { seg ->
+                        appendSubtitleSegment(seg)
+                        addSegment(seg)  // 기존 STT 결과 리스트에도 추가
+                    },
+                    onPlayableReady = {
+                        // Local 모드 전환 + 첫 자막과 함께 재생 시작
+                        val info = _lastStreamInfo.value
+                        val playUrl = info?.videoUrl
                         if (playUrl != null) {
                             _videoUrl.value = playUrl
                             _mode.value = PlayerMode.LOCAL
                             LogBus.log("VM", "스트리밍 재생 시작")
+                        } else {
+                            LogBus.log("VM", "재생 URL 없음 (오디오 전용 스트림)")
                         }
-                    }
-                },
-                onStreamInfo = { info ->
-                    _lastStreamInfo.value = info
-                    LogBus.log("URL", "제목: ${info.title}, ${info.durationSec}초")
-                },
-                onLanguageDetected = { lang -> _detectedLang.value = lang }
-            )
-            flushSegments()
-            _sttState.value = _sttState.value.copy(
-                running = false,
-                srtPath = srt?.absolutePath,
-                stage = if (srt != null) "done" else "error"
-            )
-            _streamingStt.value = false
+                    },
+                    onStreamInfo = { info ->
+                        _lastStreamInfo.value = info
+                        LogBus.log("URL", "제목: ${info.title}, ${info.durationSec}초")
+                    },
+                    onLanguageDetected = { lang -> _detectedLang.value = lang }
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                error = e.message ?: e.javaClass.simpleName
+                LogBus.log("STREAM", "예외: $error")
+            } finally {
+                flushSegments()
+                val path = srt?.absolutePath
+                _sttState.update {
+                    it.copy(
+                        running = false,
+                        srtPath = path,
+                        stage = if (srt != null) "done" else "error",
+                        message = if (srt == null && !error.isNullOrBlank()) "오류: $error" else it.message
+                    )
+                }
+                _streamingStt.value = false
+            }
         }
     }
 
     fun setSubtitleOffset(sec: Float) {
-        _subtitleOffset.value = sec.coerceIn(-3f, 3f)
-        LogBus.log("VM", "자막 오프셋: %.1f초".format(sec))
+        val v = sec.coerceIn(-3f, 3f)
+        _subtitleOffset.value = v
+        LogBus.log("VM", "자막 오프셋: %.1f초".format(v))
     }
 
     fun setSubtitleSize(size: Float) {
@@ -429,6 +479,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         val model = _whisperModel.value.model
         if (!model.isCloud && !_whisperModel.value.installed) {
             LogBus.log("STT", "로컬 모델 미설치")
+            _sttState.update { it.copy(stage = "error", message = "로컬 모델 미설치") }
             return
         }
 
@@ -436,27 +487,41 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         _sttState.value = SttState(running = true, stage = "start", percent = 0)
 
         viewModelScope.launch(Dispatchers.IO) {
-            val srt = SubtitlePipeline.run(
-                context = getApplication(),
-                sourceUri = uri,
-                model = model,
-                sourceLang = _sourceLang.value.code,
-                targetLang = "ko",
-                onProgress = { p ->
-                    _sttState.value = _sttState.value.copy(
-                        stage = p.stage, percent = p.percent, message = p.message, engine = p.engine
+            var srt: java.io.File? = null
+            var error: String? = null
+            try {
+                srt = SubtitlePipeline.run(
+                    context = getApplication(),
+                    sourceUri = uri,
+                    model = model,
+                    sourceLang = _sourceLang.value.code,
+                    targetLang = "ko",
+                    onProgress = { p ->
+                        _sttState.update {
+                            it.copy(stage = p.stage, percent = p.percent, message = p.message, engine = p.engine)
+                        }
+                        LogBus.log("STT", "${p.stage} ${p.percent}% ${p.message}")
+                    },
+                    onSegment = { seg -> addSegment(seg) },
+                    onLanguageDetected = { lang -> _detectedLang.value = lang }
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                error = e.message ?: e.javaClass.simpleName
+                LogBus.log("STT", "예외: $error")
+            } finally {
+                flushSegments()
+                val path = srt?.absolutePath
+                _sttState.update {
+                    it.copy(
+                        running = false,
+                        srtPath = path,
+                        stage = if (srt != null) "done" else "error",
+                        message = if (srt == null && !error.isNullOrBlank()) "오류: $error" else it.message
                     )
-                    LogBus.log("STT", "${p.stage} ${p.percent}% ${p.message}")
-                },
-                onSegment = { seg -> addSegment(seg) },
-                onLanguageDetected = { lang -> _detectedLang.value = lang }
-            )
-            flushSegments()
-            _sttState.value = _sttState.value.copy(
-                running = false,
-                srtPath = srt?.absolutePath,
-                stage = if (srt != null) "done" else "error"
-            )
+                }
+            }
         }
     }
 
@@ -465,38 +530,54 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         val model = _whisperModel.value.model
         if (!model.isCloud && !_whisperModel.value.installed) {
             LogBus.log("STT", "로컬 모델 미설치")
+            _sttState.update { it.copy(stage = "error", message = "로컬 모델 미설치") }
             return
         }
 
         resetSegmentBuffer()
+        _lastStreamInfo.value = null
         _sttState.value = SttState(running = true, stage = "start", percent = 0)
 
         viewModelScope.launch(Dispatchers.IO) {
-            val srt = SubtitlePipeline.runFromUrl(
-                context = getApplication(),
-                url = url,
-                model = model,
-                sourceLang = _sourceLang.value.code,
-                targetLang = "ko",
-                onProgress = { p ->
-                    _sttState.value = _sttState.value.copy(
-                        stage = p.stage, percent = p.percent, message = p.message, engine = p.engine
+            var srt: java.io.File? = null
+            var error: String? = null
+            try {
+                srt = SubtitlePipeline.runFromUrl(
+                    context = getApplication(),
+                    url = url,
+                    model = model,
+                    sourceLang = _sourceLang.value.code,
+                    targetLang = "ko",
+                    onProgress = { p ->
+                        _sttState.update {
+                            it.copy(stage = p.stage, percent = p.percent, message = p.message, engine = p.engine)
+                        }
+                        LogBus.log("URL", "${p.stage} ${p.percent}% ${p.message}")
+                    },
+                    onSegment = { seg -> addSegment(seg) },
+                    onStreamInfo = { info ->
+                        LogBus.log("URL", "제목: ${info.title}, ${info.durationSec}초")
+                        _lastStreamInfo.value = info
+                    },
+                    onLanguageDetected = { lang -> _detectedLang.value = lang }
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                error = e.message ?: e.javaClass.simpleName
+                LogBus.log("URL", "예외: $error")
+            } finally {
+                flushSegments()
+                val path = srt?.absolutePath
+                _sttState.update {
+                    it.copy(
+                        running = false,
+                        srtPath = path,
+                        stage = if (srt != null) "done" else "error",
+                        message = if (srt == null && !error.isNullOrBlank()) "오류: $error" else it.message
                     )
-                    LogBus.log("URL", "${p.stage} ${p.percent}% ${p.message}")
-                },
-                onSegment = { seg -> addSegment(seg) },
-                onStreamInfo = { info ->
-                    LogBus.log("URL", "제목: ${info.title}, ${info.durationSec}초")
-                    _lastStreamInfo.value = info
-                },
-                onLanguageDetected = { lang -> _detectedLang.value = lang }
-            )
-            flushSegments()
-            _sttState.value = _sttState.value.copy(
-                running = false,
-                srtPath = srt?.absolutePath,
-                stage = if (srt != null) "done" else "error"
-            )
+                }
+            }
         }
     }
 
@@ -510,6 +591,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     fun clearStt() {
         resetSegmentBuffer()
         _sttState.value = SttState()
+        _streamingStt.value = false
         _detectedLang.value = null
     }
 
@@ -517,7 +599,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     private fun refreshModelStatus() {
         val lang = _modelStatus.value.language
         val installed = ModelDownloader.isInstalled(getApplication(), lang)
-        _modelStatus.value = _modelStatus.value.copy(installed = installed, error = null)
+        _modelStatus.update { it.copy(installed = installed, error = null) }
         if (installed) createPipeline(lang)
     }
 
@@ -529,23 +611,23 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun selectLanguage(lang: SttLanguage) {
-        _modelStatus.value = _modelStatus.value.copy(language = lang, progress = 0f, error = null)
+        _modelStatus.update { it.copy(language = lang, progress = 0f, error = null) }
         refreshModelStatus()
     }
 
     fun downloadModel() {
         val lang = _modelStatus.value.language
         if (_modelStatus.value.downloading) return
-        _modelStatus.value = _modelStatus.value.copy(downloading = true, progress = 0f, error = null)
+        _modelStatus.update { it.copy(downloading = true, progress = 0f, error = null) }
         viewModelScope.launch {
             val ok = ModelDownloader.download(getApplication(), lang) { p ->
-                _modelStatus.value = _modelStatus.value.copy(progress = p)
+                _modelStatus.update { it.copy(progress = p.coerceIn(0f, 1f)) }
             }
             if (ok) {
-                _modelStatus.value = _modelStatus.value.copy(downloading = false, installed = true, progress = 1f)
+                _modelStatus.update { it.copy(downloading = false, installed = true, progress = 1f) }
                 createPipeline(lang)
             } else {
-                _modelStatus.value = _modelStatus.value.copy(downloading = false, error = "다운로드 실패")
+                _modelStatus.update { it.copy(downloading = false, error = "다운로드 실패") }
             }
         }
     }
@@ -605,5 +687,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         pipeline?.close()
         pipeline = null
         AudioCaptureService.onSamples = null
+        AudioCaptureService.onRawLevel = null
+        AudioCaptureService.onLevel = null
     }
 }

@@ -6,6 +6,8 @@ import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.ActivityResult
+import androidx.activity.compose.ManagedActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.platform.LocalContext
@@ -41,11 +43,14 @@ object OverlayPermissionHelper {
 @Composable
 fun rememberOverlayPermissionLauncher(
     onResult: (granted: Boolean) -> Unit
-) = rememberLauncherForActivityResult(
-    ActivityResultContracts.StartActivityForResult()
-) {
-    // 일부 기기에서 resultCode 와 무관하게 Settings.canDrawOverlays()로 실제 상태를 재확인해야 함
-    onResult(true)
+): ManagedActivityResultLauncher<Intent, ActivityResult> {
+    val context = LocalContext.current
+    return rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        // 설정 화면에서 돌아온 뒤 실제 권한 상태를 확인한다 (resultCode 로는 알 수 없음).
+        onResult(OverlayPermissionHelper.canDrawOverlays(context))
+    }
 }
 
 @Composable

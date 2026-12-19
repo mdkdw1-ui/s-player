@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioPlaybackCaptureConfiguration
@@ -19,6 +20,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -36,7 +38,7 @@ class AudioCaptureService : Service() {
         var onSamples: ((FloatArray, Int) -> Unit)? = null
         var onLevel: ((Float) -> Unit)? = null      // RMS(증폭 후, 0~1)
         var onRawLevel: ((Float) -> Unit)? = null   // RMS(원본, 0~1)
-        var isRunning: Boolean = false
+        @Volatile var isRunning: Boolean = false
             private set
 
         // AGC 파라미터
@@ -58,7 +60,12 @@ class AudioCaptureService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        startForeground(NOTIF_ID, buildNotification())
+        val notification = buildNotification()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+        } else {
+            startForeground(NOTIF_ID, notification)
+        }
 
         val resultCode = intent?.getIntExtra(EXTRA_RESULT_CODE, -1) ?: -1
         val resultData = intent?.getParcelableExtra<Intent>(EXTRA_RESULT_DATA)
@@ -68,9 +75,23 @@ class AudioCaptureService : Service() {
             return START_NOT_STICKY
         }
 
+        // 이전 캡처가 남아 있으면 정리 (중복 startService 시 누수 방지)
+        stopCapture()
+
         val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        mediaProjection = mpm.getMediaProjection(resultCode, resultData)
-        mediaProjection?.registerCallback(object : MediaProjection.Callback() {
+        val projection = try {
+            mpm.getMediaProjection(resultCode, resultData)
+        } catch (e: Exception) {
+            LogBus.log("CAP", "MediaProjection 획득 실패: ${e.message}")
+            null
+        }
+        if (projection == null) {
+            LogBus.log("CAP", "MediaProjection 없음")
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        mediaProjection = projection
+        projection.registerCallback(object : MediaProjection.Callback() {
             override fun onStop() {
                 LogBus.log("CAP", "MediaProjection 중지됨")
                 stopCapture()
@@ -90,7 +111,8 @@ class AudioCaptureService : Service() {
         val encoding = AudioFormat.ENCODING_PCM_16BIT
 
         val minBuf = AudioRecord.getMinBufferSize(sampleRate, channelMask, encoding)
-        val bufSize = maxOf(minBuf, sampleRate * 2 * 2)
+        // 1초 버퍼 대신 짧은 프레임(약 85ms)으로 읽어 실시간 자막 지연을 줄인다.
+        val bufSize = maxOf(minBuf, 4096 * 2 * 2)
 
         val config = AudioPlaybackCaptureConfiguration.Builder(projection)
             .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
@@ -120,7 +142,12 @@ class AudioCaptureService : Service() {
             return
         }
 
-        audioRecord?.startRecording()
+        try {
+            audioRecord?.startRecording()
+        } catch (e: Exception) {
+            LogBus.log("CAP", "startRecording 실패: ${e.message}")
+            return
+        }
         isRunning = true
         smoothGain = 1f
         LogBus.log("CAP", "캡처 시작 sampleRate=$sampleRate stereo, AGC on")
@@ -128,10 +155,17 @@ class AudioCaptureService : Service() {
         captureJob = scope.launch {
             val buf = ByteArray(bufSize)
             while (isRunning) {
-                val n = audioRecord?.read(buf, 0, buf.size) ?: -1
-                if (n <= 0) continue
+                val rec = audioRecord ?: break
+                val n = try { rec.read(buf, 0, buf.size) } catch (e: Exception) { -1 }
+                if (n < 0) {
+                    LogBus.log("CAP", "AudioRecord.read 오류($n) → 캡처 중지")
+                    break
+                }
+                if (n == 0) continue
+                val bytes = (n / 4) * 4   // stereo 16bit 프레임 경계 정렬
+                if (bytes <= 0) continue
 
-                val shorts = ByteBuffer.wrap(buf, 0, n)
+                val shorts = ByteBuffer.wrap(buf, 0, bytes)
                     .order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
                 val frames = shorts.remaining() / 2
                 val raw = FloatArray(frames)
@@ -202,18 +236,24 @@ class AudioCaptureService : Service() {
         return out
     }
 
+    @Synchronized
     private fun stopCapture() {
         isRunning = false
-        try { captureJob?.cancel() } catch (_: Exception) {}
-        try { audioRecord?.stop() } catch (_: Exception) {}
-        try { audioRecord?.release() } catch (_: Exception) {}
+        // 먼저 참조를 비워 MediaProjection.Callback.onStop 재진입 시 재귀 호출을 막는다.
+        val rec = audioRecord
         audioRecord = null
-        try { mediaProjection?.stop() } catch (_: Exception) {}
+        val projection = mediaProjection
         mediaProjection = null
+        try { captureJob?.cancel() } catch (_: Exception) {}
+        captureJob = null
+        try { rec?.stop() } catch (_: Exception) {}
+        try { rec?.release() } catch (_: Exception) {}
+        try { projection?.stop() } catch (_: Exception) {}
     }
 
     override fun onDestroy() {
         stopCapture()
+        try { scope.cancel() } catch (_: Exception) {}
         super.onDestroy()
     }
 
