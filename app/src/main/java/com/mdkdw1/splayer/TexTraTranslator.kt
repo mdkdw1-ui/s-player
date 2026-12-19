@@ -22,11 +22,13 @@ object TexTraTranslator {
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
-        .dns { hostname ->
-            val addrs = java.net.InetAddress.getAllByName(hostname)
-            val ipv4 = addrs.filterIsInstance<java.net.Inet4Address>()
-            if (ipv4.isNotEmpty()) ipv4 else addrs.toList()
-        }
+        .dns(object : okhttp3.Dns {
+            override fun lookup(hostname: String): List<java.net.InetAddress> {
+                val addrs = java.net.InetAddress.getAllByName(hostname)
+                val ipv4 = addrs.filterIsInstance<java.net.Inet4Address>()
+                return if (ipv4.isNotEmpty()) ipv4 else addrs.toList()
+            }
+        })
         .build()
 
     private val client = newClient()
