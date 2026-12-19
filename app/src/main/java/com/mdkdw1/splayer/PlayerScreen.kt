@@ -92,6 +92,12 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
         onDenied = { LogBus.log("CAP", "권한 거부됨") }
     )
 
+    val overlayLauncher = rememberOverlayPermissionLauncher {
+        if (OverlayPermissionHelper.canDrawOverlays(ctx)) {
+            FloatingSubtitleService.start(ctx)
+        }
+    }
+
     // SAF 폴더 선택
     val folderPicker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocumentTree()
@@ -217,6 +223,19 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                             onClick = {
                                 if (captureOn) vm.stopCapture()
                                 else captureLauncher.launch(buildCaptureIntent(ctx))
+                                moreMenuOpen = false
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text(if (FloatingSubtitleService.isRunning) "플로팅 자막 끄기" else "플로팅 자막 켜기") },
+                            onClick = {
+                                if (FloatingSubtitleService.isRunning) {
+                                    FloatingSubtitleService.stop(ctx)
+                                } else if (OverlayPermissionHelper.canDrawOverlays(ctx)) {
+                                    FloatingSubtitleService.start(ctx)
+                                } else {
+                                    overlayLauncher.launch(OverlayPermissionHelper.buildSettingsIntent(ctx))
+                                }
                                 moreMenuOpen = false
                             }
                         )
@@ -454,9 +473,27 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
 
         // 본문 영역
         // 현재 재생 시간에 맞는 자막 (오버레이용)
-        val currentLiveCue = remember(subtitleTrack, playbackPositionMs, subtitleOffset) {
-            val adjustedPos = playbackPositionMs - (subtitleOffset * 1000).toLong()
-            subtitleTrack.lastOrNull { adjustedPos in it.startMs..it.endMs }
+        val cueResult = remember(subtitleTrack, playbackPositionMs, subtitleOffset, speed) {
+            SpeedSubtitleHelper.findActiveCue(
+                track = subtitleTrack,
+                positionMs = playbackPositionMs,
+                offsetSec = subtitleOffset,
+                playbackSpeed = speed,
+                speedAdaptive = true
+            )
+        }
+        val currentLiveCue = cueResult.current
+
+        LaunchedEffect(cueResult, speed) {
+            if (FloatingSubtitleService.isRunning && cueResult.current != null) {
+                FloatingSubtitleService.updateCue(
+                    original = cueResult.current.original,
+                    translated = cueResult.current.translated,
+                    nextPreview = cueResult.nextPreview?.translated?.ifBlank { cueResult.nextPreview.original },
+                    playbackSpeed = speed,
+                    isFinal = true
+                )
+            }
         }
 
         Box(modifier = Modifier.weight(1f)) {

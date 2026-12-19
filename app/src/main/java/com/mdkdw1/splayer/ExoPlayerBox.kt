@@ -80,7 +80,7 @@ fun ExoPlayerBox(
     }
 
     LaunchedEffect(speed) {
-        player.playbackParameters = PlaybackParameters(speed.coerceIn(0.25f, 4.0f))
+        player.playbackParameters = SpeedSubtitleHelper.buildPlaybackParameters(speed)
     }
 
     // 재생 위치 콜백 (100ms 폴링)
