@@ -29,6 +29,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.C
+import androidx.media3.common.AudioAttributes
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
@@ -70,10 +71,22 @@ fun ExoPlayerBox(
     /** v0.8.9: 좌상단 HUD 에 표시할 실시간 자막 상태 문구 (듣는 중... / 번역 중... / 오류). */
     liveStatusText: String? = null,
     liveStatusIsError: Boolean = false,
-    /** v0.8.9: 16kHz 모노 PCM (재사용 버퍼, 샘플 수). 호출이 끝나기 전에 소비해야 한다. */
+    /** v0.9.3: 16kHz 모노 PCM (재사용 버퍼, 샘플 수). 호출이 끝나기 전에 소비해야 한다. */
     onPcmSamples16k: ((FloatArray, Int) -> Unit)? = null,
-    /** v0.8.9: PCM 캡처 실제 on/off (재생 중 && 자막 ON && PCM 자막 ON) 알림. */
+    /** v0.9.3: PCM 캡처 실제 on/off (재생 중 && 자막 ON && PCM 자막 ON) 알림. */
     onPcmCaptureActive: ((Boolean) -> Unit)? = null,
+    /** v0.9.3: 최근 시청/이어보기 — 새 미디어 로드 시 시작할 위치(ms). 0 이면 처음부터. */
+    startPositionMs: Long = 0L,
+    /** v0.9.3: 같은 URL 을 처음부터 다시 재생할 때 증가하는 토큰(강제 재로드). */
+    restartToken: Int = 0,
+    /** v0.9.3: 백그라운드 오디오 유지 옵션(오디오 포커스 해제 + WAKE_MODE_NETWORK). */
+    keepAudioInBackground: Boolean = false,
+    /** v0.9.3: 자막 스타일(글자 크기·배경 투명도·세로 위치). */
+    subtitleStyle: SubtitleStyleConfig = SubtitleStyleConfig.DEFAULT,
+    /** v0.9.3: 미디어 길이 콜백. */
+    onDuration: ((Long) -> Unit)? = null,
+    /** v0.9.3: 재생 위치 저장 콜백(주기적 + dispose 시). */
+    onSavePosition: ((Long, Long) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -226,10 +239,28 @@ fun ExoPlayerBox(
         }
     }
 
-    // 무음 자막 모드: 스피커(플레이어) 볼륨만 0으로 만든다. 기기 미디어 볼륨과 무관하게 자막은 스트림 STT 로 생성된다.
-    LaunchedEffect(muted) {
+    // v0.9.3: 백그라운드 오디오 유지 옵션 — 오디오 포커스를 놓고도 계속 재생 + 화면 꺼짐 대비 wake mode
+    LaunchedEffect(keepAudioInBackground, player) {
         try {
-            player.volume = if (muted) 0f else 1f
+            val attrs = AudioAttributes.Builder()
+                .setUsage(C.USAGE_MEDIA)
+                .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+                .build()
+            player.setAudioAttributes(attrs, PlaybackFeaturePolicy.exoHandleAudioFocus(keepAudioInBackground))
+            if (PlaybackFeaturePolicy.useWakeMode(keepAudioInBackground)) {
+                player.setWakeMode(C.WAKE_MODE_NETWORK)
+            } else {
+                player.setWakeMode(C.WAKE_MODE_NONE)
+            }
+        } catch (t: Throwable) {
+            LogBus.log("ExoPlayer", "백그라운드 오디오 옵션 적용 실패: ${t.message ?: t.javaClass.simpleName}")
+        }
+    }
+
+    // 무음 자막 모드: 스피커(플레이어) 볼륨만 0으로 만든다. 기기 미디어 볼륨과 무관하게 자막은 스트림 STT 로 생성된다.
+    LaunchedEffect(muted, keepAudioInBackground) {
+        try {
+            player.volume = PlaybackFeaturePolicy.effectiveVolume(keepAudioInBackground, muted)
         } catch (t: Throwable) {
             LogBus.log("ExoPlayer", "볼륨 적용 실패: ${t.message ?: t.javaClass.simpleName}")
         }
@@ -237,6 +268,9 @@ fun ExoPlayerBox(
 
     // onPlaybackPosition 람다가 매 리컴포지션마다 새로 만들어져도 폴링 루프가 재시작되지 않게 한다.
     val positionCallback by rememberUpdatedState(onPlaybackPosition)
+    val durationCallback by rememberUpdatedState(onDuration)
+    val savePositionCallback by rememberUpdatedState(onSavePosition)
+    val startPositionState = rememberUpdatedState(startPositionMs)
 
     // 오프셋 변경 시 SRT 재생성 (파일 IO 는 IO 디스패처에서)
     LaunchedEffect(subtitleFile, subtitleOffsetSec) {
@@ -264,8 +298,8 @@ fun ExoPlayerBox(
 
     // 미디어 로드
     val loadedUrl = remember { mutableStateOf<String?>(null) }
-    val loadKey = safeUrl + "\u0000" + (effectiveAudioUrl ?: "")
-    LaunchedEffect(safeUrl, effectiveAudioUrl, adjustedSrtFile, subtitleEnabled, useExternalSubtitle) {
+    val loadKey = safeUrl + "\u0000" + (effectiveAudioUrl ?: "") + "\u0000" + restartToken
+    LaunchedEffect(safeUrl, effectiveAudioUrl, adjustedSrtFile, subtitleEnabled, useExternalSubtitle, restartToken) {
         // 새 미디어 로드: 오디오 트랙 진단 상태 초기화
         hasSelectedAudioTrack = null
         audioTrackMissing = false
@@ -341,7 +375,16 @@ fun ExoPlayerBox(
                 LogBus.log("ExoPlayer", "prepare 실패: ${t.message ?: t.javaClass.simpleName}")
             }
             try {
-                if (sameUrl && keepPosition > 0) player.seekTo(keepPosition)
+                if (sameUrl && keepPosition > 0) {
+                    player.seekTo(keepPosition)
+                } else if (!sameUrl) {
+                    // v0.9.3: 최근 시청/이어보기 시작 위치
+                    val startPos = startPositionState.value.coerceAtLeast(0L)
+                    if (startPos > 0L) {
+                        player.seekTo(startPos)
+                        LogBus.log("ExoPlayer", "이어보기 위치로 시크: ${ResumePolicy.formatClock(startPos)}")
+                    }
+                }
             } catch (t: Throwable) {
                 LogBus.log("ExoPlayer", "seekTo 실패: ${t.message ?: t.javaClass.simpleName}")
             }
@@ -367,11 +410,24 @@ fun ExoPlayerBox(
         }
     }
 
-    // 재생 위치 콜백 (100ms 폴링)
+    // 재생 위치 콜백 (100ms 폴링) + v0.9.3 길이 콜백/이어보기 주기 저장
     LaunchedEffect(player) {
+        var lastDurationMs = -1L
+        var lastSavedMs = -1L
         while (true) {
             try {
-                positionCallback?.invoke(player.currentPosition)
+                val pos = player.currentPosition
+                positionCallback?.invoke(pos)
+                val durRaw = try { player.duration } catch (_: Throwable) { C.TIME_UNSET }
+                val dur = if (durRaw == C.TIME_UNSET || durRaw < 0L) 0L else durRaw
+                if (dur > 0L && dur != lastDurationMs) {
+                    lastDurationMs = dur
+                    durationCallback?.invoke(dur)
+                }
+                if (pos > 0L && kotlin.math.abs(pos - lastSavedMs) >= ResumePolicy.SAVE_STEP_MS) {
+                    lastSavedMs = pos
+                    savePositionCallback?.invoke(pos, dur)
+                }
             } catch (_: Exception) {}
             kotlinx.coroutines.delay(100)
         }
@@ -412,6 +468,13 @@ fun ExoPlayerBox(
     DisposableEffect(Unit) {
         onDispose {
             try {
+                // v0.9.3: 화면을 벗어나는 순간에도 재생 위치를 저장한다.
+                val pos = player.currentPosition
+                val durRaw = player.duration
+                val dur = if (durRaw == C.TIME_UNSET || durRaw < 0L) 0L else durRaw
+                savePositionCallback?.invoke(pos, dur)
+            } catch (_: Throwable) {}
+            try {
                 pcmTap.setCapturing(false)
                 pcmActiveState.value?.invoke(false)
             } catch (_: Exception) {}
@@ -435,18 +498,20 @@ fun ExoPlayerBox(
                     setShowNextButton(false)
                     setShowPreviousButton(false)
 
-                    // 자막 텍스트: 고대비 흰색 + 드롭 섀도, 배경은 딥 다크 글래스.
+                    // 자막 텍스트: 고대비 흰색 + 드롭 섀도, 배경은 딥 다크 글래스. (v0.9.3 스타일 반영)
+                    val st = subtitleStyle.normalized()
                     subtitleView?.setStyle(
                         CaptionStyleCompat(
                             AndroidColor.WHITE,
-                            AndroidColor.argb(178, 8, 13, 28),
+                            AndroidColor.argb(st.backgroundAlpha(), 8, 13, 28),
                             AndroidColor.TRANSPARENT,
                             CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW,
                             AndroidColor.WHITE,
                             null
                         )
                     )
-                    subtitleView?.setFractionalTextSize(subtitleSizeFraction)
+                    subtitleView?.setFractionalTextSize(subtitleSizeFraction * st.fontScale)
+                    subtitleView?.setBottomPaddingFraction(st.bottomPaddingFraction())
 
                     // 하단 자막 영역 그라디언트 스크림: 영상 표면 위, SubtitleView 아래에 삽입한다.
                     attachSubtitleScrim(subtitleView)
@@ -469,7 +534,21 @@ fun ExoPlayerBox(
                 }
             },
             update = { view ->
-                view.subtitleView?.setFractionalTextSize(subtitleSizeFraction)
+                val st = subtitleStyle.normalized()
+                view.subtitleView?.setFractionalTextSize(subtitleSizeFraction * st.fontScale)
+                view.subtitleView?.setBottomPaddingFraction(st.bottomPaddingFraction())
+                try {
+                    view.subtitleView?.setStyle(
+                        CaptionStyleCompat(
+                            AndroidColor.WHITE,
+                            AndroidColor.argb(st.backgroundAlpha(), 8, 13, 28),
+                            AndroidColor.TRANSPARENT,
+                            CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW,
+                            AndroidColor.WHITE,
+                            null
+                        )
+                    )
+                } catch (_: Throwable) {}
             }
         )
 

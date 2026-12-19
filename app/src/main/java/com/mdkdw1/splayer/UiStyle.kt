@@ -181,4 +181,51 @@ object UiStyle {
 
     /** LiveBridge 스타일 이전 문맥 줄(↳ 직전 확정 번역문) 색: 한 톤 더 흐릿한 인디고 그레이. */
     fun floatingContextColor(): Int = 0xFFB8C7EA.toInt()
+
+    // ===== v0.9.3: 딥 스페이스 글래스 디자인 토큰 =====
+    /** 유리 패널 상/하단 (딥 네이비 → 미드나이트). */
+    const val GLASS_PANEL_TOP = 0xFF142048.toInt()
+    const val GLASS_PANEL_BOTTOM = 0xFF0A1024.toInt()
+    const val GLASS_BORDER_BRIGHT = 0xFFA5B4FC.toInt()
+    const val GLASS_BORDER_SOFT = 0xFF38BDF8.toInt()
+    const val ACCENT_TEAL = 0xFF2DD4BF.toInt()
+    const val ACCENT_ROSE = 0xFFFDA4AF.toInt()
+    const val ACCENT_MINT = 0xFF6EE7B7.toInt()
+
+    /** 미세 그라디언트 보더 스톱 (위 밝음 → 아래 투명). */
+    fun glassPanelGradient(): List<Int> = listOf(GLASS_PANEL_TOP, GLASS_PANEL_BOTTOM)
+    fun accentBorderStops(): List<Int> = listOf(
+        alpha(GLASS_BORDER_BRIGHT, 0x66),
+        alpha(GLASS_BORDER_SOFT, 0x2E),
+        alpha(0xFFFFFFFF.toInt(), 0x14)
+    )
+
+    /** 실시간 자막 단계별 강조색 (어두운 패널 위 고대비). */
+    fun stageAccentColor(stage: String): Int = when (stage) {
+        "listening" -> LIVE_GREEN
+        "transcribing" -> ACCENT_SKY
+        "translating" -> ACCENT_AMBER
+        "error" -> LIVE_RED
+        else -> TEXT_TERTIARY
+    }
+
+    /** 상태별 펄스 알파 (0.35~1.0, 기본 주기 1400ms). */
+    fun pulseAlpha(elapsedMs: Long, periodMs: Long = 1400L): Float =
+        liveDotAlpha(elapsedMs, periodMs, 0.35f, 1.0f)
+
+    /** v0.9.3 상단 헤더용 상태 요약 문구. */
+    fun featureOptionsBadge(pipEnabled: Boolean, bgAudioEnabled: Boolean): String =
+        PlaybackFeaturePolicy.optionsSummary(pipEnabled, bgAudioEnabled)
+
+    /** 이어보기 배지 문구. */
+    fun resumeBadgeText(positionMs: Long): String = "⏪ 이어보기 ${ResumePolicy.formatClock(positionMs)}"
+
+    /** 대본(자막) 개수 배지 문구. */
+    fun transcriptBadgeText(count: Int): String = "📄 대본 ${count.coerceAtLeast(0)}줄"
+
+    /** 자막 스타일 요약 배지. */
+    fun subtitleStyleSummary(style: SubtitleStyleConfig): String {
+        val s = style.normalized()
+        return "Aa ${s.fontScaleLabel()} · 배경 ${s.backgroundLabel()} · ${s.positionLabel()} · ${s.maxLinesLabel()} · ${s.dualLabel()}"
+    }
 }

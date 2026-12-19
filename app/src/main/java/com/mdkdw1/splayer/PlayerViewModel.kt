@@ -191,6 +191,44 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     private val _detectedLang = MutableStateFlow<String?>(null)
     val detectedLang: StateFlow<String?> = _detectedLang
 
+    // ===== v0.9.3: 자막 스타일 커스터마이징 =====
+    private val _subtitleStyle = MutableStateFlow(SubtitleStyleConfig.DEFAULT)
+    val subtitleStyle: StateFlow<SubtitleStyleConfig> = _subtitleStyle
+
+    // ===== v0.9.3: 최근 시청 / 이어보기 =====
+    private val _watchHistory = MutableStateFlow<List<WatchEntry>>(emptyList())
+    val watchHistory: StateFlow<List<WatchEntry>> = _watchHistory
+
+    private val _resumeStartPositionMs = MutableStateFlow(0L)
+    val resumeStartPositionMs: StateFlow<Long> = _resumeStartPositionMs
+
+    // v0.9.3: 이어보기 배너용(재생 시작 시 복원한 지점 — 재생 중 진행해도 배너 문구는 유지)
+    private val _resumeBannerMs = MutableStateFlow(0L)
+    val resumeBannerMs: StateFlow<Long> = _resumeBannerMs
+
+    // 같은 URL 을 '처음부터 다시 재생' 할 때 ExoPlayerBox 를 강제로 다시 로드하는 토큰
+    private val _playRestartToken = MutableStateFlow(0)
+    val playRestartToken: StateFlow<Int> = _playRestartToken
+
+    // ===== v0.9.3: 대본(실시간 자막 타임라인) 세션 =====
+    private val transcriptSession = TranscriptSession()
+    private val _transcriptEntries = MutableStateFlow<List<TranscriptEntry>>(emptyList())
+    val transcriptEntries: StateFlow<List<TranscriptEntry>> = _transcriptEntries
+    private var pipelineTranscriptCursorMs = 0L
+
+    // ===== v0.9.3: PIP / 백그라운드 오디오 유지 =====
+    private val _pipEnabled = MutableStateFlow(false)
+    val pipEnabled: StateFlow<Boolean> = _pipEnabled
+
+    private val _backgroundAudioEnabled = MutableStateFlow(false)
+    val backgroundAudioEnabled: StateFlow<Boolean> = _backgroundAudioEnabled
+
+    private var currentDurationMs: Long = 0L
+    private var currentMediaTitle: String = ""
+    private var lastSavedPositionMs: Long = -1L
+    private var lastPositionSaveAt: Long = 0L
+    private var lastStyleLogAt: Long = 0L
+
     @Volatile
     private var pipeline: TranslationPipeline? = null
 
@@ -217,6 +255,15 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         // 저장된 역배속 보정 값을 먼저 복원한 뒤 파이프라인을 만든다.
         _speedCorrection.value = StretchPrefs.load(app)
         SpeedCorrection.addListener(speedListener)
+        // v0.9.3: 자막 스타일 · 최근 시청 · PIP/백오디오 설정 복원
+        try {
+            _subtitleStyle.value = SubtitleStylePrefs.load(app)
+            _watchHistory.value = ResumePrefs.getAll(app)
+            _pipEnabled.value = WebPrefs.isPipEnabled(app)
+            _backgroundAudioEnabled.value = WebPrefs.isBackgroundAudioEnabled(app)
+        } catch (t: Throwable) {
+            LogBus.log("VM", "v0.9.3 설정 복원 실패: ${t.message ?: t.javaClass.simpleName}")
+        }
         refreshModelStatus()
         refreshWhisperStatus()
         refreshModelFolder()
@@ -241,6 +288,8 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             targetLangCode = { "ko" },
             onStatus = { stage, message ->
                 _liveCaption.update { it.copy(stage = stage, message = message) }
+                // v0.9.3: 플로팅 자막창 헤더에도 실시간 엔진 상태를 피드백한다.
+                FloatingSubtitleService.updateLiveStage(stage, message)
             },
             onResult = { original, translated, isFinal ->
                 _subtitle.value = SubtitleCue(original, translated, isFinal)
@@ -376,6 +425,8 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                 _sttState.update { it.copy(segments = segmentBuffer.toList()) }
             }
         }
+        // v0.9.3: 실시간 자막 타임라인(대본)에도 기록
+        recordTranscript(seg.original, seg.translated, seg.startMs, seg.endMs)
     }
 
     private fun flushSegments() {
@@ -454,6 +505,61 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     fun appendSubtitleSegment(seg: SubtitlePipeline.Segment) {
         // 병렬 청크 콜백이 순서와 무관하게 도착할 수 있어 시작 시간 순서를 유지한다.
         _subtitleTrack.update { track -> SubtitleTextUtils.insertSegmentSorted(track, seg) }
+        // v0.9.3: 실시간 자막 타임라인(대본)에도 기록(TranscriptSession 이 중복을 병합)
+        recordTranscript(seg.original, seg.translated, seg.startMs, seg.endMs)
+    }
+
+    // ============ v0.9.3: 대본(타임라인) 기록 · 내보내기 ============
+    private fun recordTranscript(original: String, translated: String, startMs: Long, endMs: Long) {
+        try {
+            if (transcriptSession.add(original, translated, startMs, endMs)) {
+                _transcriptEntries.value = transcriptSession.snapshot()
+            }
+        } catch (t: Throwable) {
+            LogBus.log("VM", "대본 기록 예외: ${t.message ?: t.javaClass.simpleName}")
+        }
+    }
+
+    /** 외부 캡처/JS 자막 파이프라인은 재생 위치가 없을 수 있어 세션 커서로 타임라인을 만든다. */
+    private fun recordPipelineTranscript(original: String, translated: String) {
+        val pos = if (_mode.value == PlayerMode.LOCAL && _playbackPositionMs.value > 0L) {
+            _playbackPositionMs.value
+        } else {
+            pipelineTranscriptCursorMs
+        }
+        val start = maxOf(pos, 0L)
+        val end = start + 2500L
+        pipelineTranscriptCursorMs = end
+        recordTranscript(original, translated, start, end)
+    }
+
+    fun clearTranscript() {
+        transcriptSession.clear()
+        pipelineTranscriptCursorMs = 0L
+        _transcriptEntries.value = emptyList()
+    }
+
+    /** 대본 내보내기용 스냅샷. 세션이 비어 있으면 STT 결과 세그먼트로 대체한다. */
+    private fun currentTranscriptEntries(): List<TranscriptEntry> {
+        val snap = transcriptSession.snapshot()
+        if (snap.isNotEmpty()) return snap
+        return _sttState.value.segments.map {
+            TranscriptEntry(it.startMs, it.endMs, it.original, it.translated)
+        }
+    }
+
+    fun exportTranscriptSrt(): java.io.File? {
+        val entries = currentTranscriptEntries()
+        val f = TranscriptFileStore.writeSrt(getApplication(), entries, _subtitleStyle.value.dualSubtitle)
+        if (f == null) LogBus.log("VM", "SRT 내보내기: 내보낼 자막 없음/실패")
+        return f
+    }
+
+    fun exportTranscriptTxt(): java.io.File? {
+        val entries = currentTranscriptEntries()
+        val f = TranscriptFileStore.writeTxt(getApplication(), entries, _subtitleStyle.value.dualSubtitle)
+        if (f == null) LogBus.log("VM", "TXT 내보내기: 내보낼 자막 없음/실패")
+        return f
     }
 
     fun clearSubtitleTrack() {
@@ -462,6 +568,131 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
     fun updatePlaybackPosition(ms: Long) {
         _playbackPositionMs.value = ms
+        // v0.9.3: 이어보기 위치 저장은 ExoPlayerBox 의 주기/해제 콜백(onSavePosition → saveCurrentPlaybackPosition)이
+        // 담당한다(중복 SharedPreferences 쓰기 방지).
+    }
+
+    /** ExoPlayerBox 가 미디어 길이를 알려주면 이어보기 저장 정확도를 위해 보관한다. */
+    fun onDurationChanged(durationMs: Long) {
+        if (durationMs > 0L) currentDurationMs = durationMs
+    }
+
+    /** 재생 종료/화면 이탈 시점의 위치를 저장한다(ExoPlayerBox onDispose 에서 호출). */
+    fun saveCurrentPlaybackPosition(url: String?, positionMs: Long, durationMs: Long) {
+        try {
+            if (url == null || !ResumePolicy.isValidUrl(url)) return
+            if (durationMs > 0L) currentDurationMs = durationMs
+            if (!ResumePolicy.shouldSave(positionMs, currentDurationMs)) return
+            // 같은 위치를 짧은 간격으로 반복 저장하지 않는다(폴링 100ms + 5초 스텝 콜백 보호)
+            if (positionMs == lastSavedPositionMs && System.currentTimeMillis() - lastPositionSaveAt < 3000L) return
+            lastSavedPositionMs = positionMs
+            lastPositionSaveAt = System.currentTimeMillis()
+            saveWatchPosition(url, positionMs, currentDurationMs)
+            // 같은 영상으로 재진입(예: STT 패널 열기/닫기)할 때 마지막 지점부터 재개하도록 시작 지점을 갱신
+            if (url == _videoUrl.value) _resumeStartPositionMs.value = positionMs
+        } catch (t: Throwable) {
+            LogBus.log("VM", "재생 위치 저장 예외: ${t.message ?: t.javaClass.simpleName}")
+        }
+    }
+
+    private fun saveWatchPosition(url: String, positionMs: Long, durationMs: Long) {
+        try {
+            val title = currentMediaTitle.trim().ifBlank { MediaUrlUtils.displayName(url) }
+            val entry = WatchEntry(
+                url = url,
+                title = title,
+                positionMs = positionMs.coerceAtLeast(0L),
+                durationMs = durationMs.coerceAtLeast(0L),
+                updatedAt = System.currentTimeMillis()
+            )
+            _watchHistory.value = ResumePrefs.upsert(getApplication(), entry)
+        } catch (t: Throwable) {
+            LogBus.log("VM", "최근 시청 저장 예외: ${t.message ?: t.javaClass.simpleName}")
+        }
+    }
+
+    fun refreshWatchHistory() {
+        try {
+            _watchHistory.value = ResumePrefs.getAll(getApplication())
+        } catch (_: Throwable) {
+            _watchHistory.value = emptyList()
+        }
+    }
+
+    fun removeWatchEntry(url: String) {
+        try {
+            _watchHistory.value = ResumePrefs.remove(getApplication(), url)
+        } catch (t: Throwable) {
+            LogBus.log("VM", "최근 시청 삭제 실패: ${t.message}")
+        }
+    }
+
+    fun clearWatchHistory() {
+        try {
+            ResumePrefs.clear(getApplication())
+            _watchHistory.value = emptyList()
+            LogBus.log("VM", "최근 시청 전체 삭제")
+        } catch (t: Throwable) {
+            LogBus.log("VM", "최근 시청 전체 삭제 실패: ${t.message}")
+        }
+    }
+
+    /** 최근 시청 목록에서 항목을 눌러 이어보기/처음부터 재생. */
+    fun playWatchEntry(entry: WatchEntry, restart: Boolean = false) {
+        playMediaInApp(entry.url, silent = _silentSubtitleMode.value, restart = restart)
+    }
+
+    /** 현재 영상의 저장 위치를 지우고 처음부터 다시 재생한다. */
+    fun restartCurrentPlayback() {
+        try {
+            val url = _videoUrl.value
+            if (!MediaUrlUtils.isValidPlaybackUrl(url)) return
+            ResumePrefs.remove(getApplication(), url)
+            refreshWatchHistory()
+            playMediaInApp(url, silent = _silentSubtitleMode.value, restart = true)
+        } catch (t: Throwable) {
+            LogBus.log("VM", "처음부터 재생 실패: ${t.message ?: t.javaClass.simpleName}")
+        }
+    }
+
+    // ============ v0.9.3: 자막 스타일 / PIP / 백오디오 ============
+    private fun updateSubtitleStyle(transform: (SubtitleStyleConfig) -> SubtitleStyleConfig) {
+        try {
+            val next = SubtitleStylePrefs.save(getApplication(), transform(_subtitleStyle.value))
+            _subtitleStyle.value = next
+            FloatingSubtitleService.syncSubtitleStyle(next)
+            // 슬라이더 드래그 중 로그 홍수를 막기 위해 0.5초에 한 번만 기록
+            val now = System.currentTimeMillis()
+            if (now - lastStyleLogAt > 500L) {
+                lastStyleLogAt = now
+                LogBus.log("VM", "자막 스타일: ${UiStyle.subtitleStyleSummary(next)}")
+            }
+        } catch (t: Throwable) {
+            LogBus.log("VM", "자막 스타일 저장 실패: ${t.message ?: t.javaClass.simpleName}")
+        }
+    }
+
+    fun setSubtitleFontScale(scale: Float) = updateSubtitleStyle { it.copy(fontScale = scale) }
+    fun cycleSubtitleFontScale() = updateSubtitleStyle { it.copy(fontScale = SubtitleStyleConfig.nextFontScale(it.fontScale)) }
+    fun setSubtitleBackgroundOpacity(opacity: Float) = updateSubtitleStyle { it.copy(backgroundOpacity = opacity) }
+    fun cycleSubtitleBackgroundOpacity() = updateSubtitleStyle { it.copy(backgroundOpacity = SubtitleStyleConfig.nextBackgroundOpacity(it.backgroundOpacity)) }
+    fun cycleSubtitlePosition() = updateSubtitleStyle { it.copy(position = it.position.next()) }
+    fun cycleSubtitleMaxLines() = updateSubtitleStyle { it.copy(maxLines = SubtitleStyleConfig.nextMaxLines(it.maxLines)) }
+    fun toggleDualSubtitle() = updateSubtitleStyle { it.copy(dualSubtitle = !it.dualSubtitle) }
+    fun resetSubtitleStyle() = updateSubtitleStyle { SubtitleStyleConfig.DEFAULT }
+
+    fun togglePip() {
+        val next = !_pipEnabled.value
+        WebPrefs.setPipEnabled(getApplication(), next)
+        _pipEnabled.value = next
+        LogBus.log("VM", "PIP 자동 전환 ${if (next) "ON" else "OFF"}")
+    }
+
+    fun toggleBackgroundAudio() {
+        val next = !_backgroundAudioEnabled.value
+        WebPrefs.setBackgroundAudioEnabled(getApplication(), next)
+        _backgroundAudioEnabled.value = next
+        LogBus.log("VM", "백그라운드 오디오 유지 ${if (next) "ON" else "OFF"}")
     }
 
     // ===== 스트리밍 STT (첫 청크 재생) =====
@@ -477,6 +708,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
         resetSegmentBuffer()
         clearSubtitleTrack()
+        clearTranscript()
         _sttState.value = SttState(running = true, stage = "start", percent = 0)
         _streamingStt.value = true
 
@@ -548,6 +780,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         val gen = ++streamSttGeneration
         resetSegmentBuffer()
         clearSubtitleTrack()
+        clearTranscript()
         _lastStreamInfo.value = null
         _sttState.value = SttState(running = true, stage = "start", percent = 0)
         _streamingStt.value = true
@@ -747,7 +980,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
      * silent=true 면 스피커(플레이어) 볼륨을 0으로 두고, ExoPlayer 가 디코딩하는 원본 PCM 을
      * TeeAudioProcessor 로 실시간 수집해 자막을 만든다(볼륨 0·기기 미디어 볼륨 0 이어도 자막 생성).
      */
-    fun playMediaInApp(url: String, silent: Boolean = true) {
+    fun playMediaInApp(url: String, silent: Boolean = true, restart: Boolean = false) {
         // v0.9.1: 재생 클릭 경로에서 발생하는 모든 예외를 앱 크래시 대신 로그로 남긴다.
         try {
             val target = url.trim()
@@ -768,10 +1001,23 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             }
             _audioTrackUrl.value = pairedAudio
             _silentSubtitleMode.value = silent
+            // v0.9.3: 최근 시청/이어보기 — 저장된 위치가 있으면 그 지점부터 재생한다.
+            val saved = if (restart) null else ResumePrefs.find(getApplication(), target)
+            val resumePos = if (restart) 0L else ResumePrefs.resumePosition(getApplication(), target)
+            currentMediaTitle = saved?.title?.trim().orEmpty().ifBlank { MediaUrlUtils.displayName(target) }
+            currentDurationMs = saved?.durationMs ?: 0L
+            lastSavedPositionMs = resumePos
+            lastPositionSaveAt = System.currentTimeMillis()
+            _resumeStartPositionMs.value = resumePos
+            _resumeBannerMs.value = resumePos
+            if (restart) _playRestartToken.update { it + 1 }
             _videoUrl.value = target
             _mode.value = PlayerMode.LOCAL
             // v0.8.8: STT 결과 패널/펼친 도구 카드를 닫아 ExoPlayerBox 영상이 바로 보이게 한다.
             _videoRevealSignal.update { it + 1 }
+
+            // v0.9.3: 새 영상은 대본 세션을 새로 시작한다.
+            clearTranscript()
 
             // v0.8.9: URL 전체 다운로드 스트리밍 STT(기존 runUrlSttStreaming)는 취소하고
             // ExoPlayer 실시간 PCM 자막을 우선 사용한다(중복 STT 호출 방지).
@@ -790,7 +1036,8 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             _pcmLiveEnabled.value = pcm
             if (!pcm) pcmEngine?.setActive(false)
             val audioLabel = pairedAudio?.let { "분리오디오=${MediaUrlUtils.displayName(it)}" } ?: "분리오디오=없음"
-            LogBus.log("VM", "앱 내 플레이어 재생: ${target.take(100)} ($audioLabel, 무음=$silent, PCM실시간자막=$pcm)")
+            val resumeLabel = if (resumePos > 0L) ", 이어보기 ${ResumePolicy.formatClock(resumePos)}" else ""
+            LogBus.log("VM", "앱 내 플레이어 재생: ${target.take(100)} ($audioLabel, 무음=$silent, PCM실시간자막=$pcm$resumeLabel)")
         } catch (t: Throwable) {
             LogBus.log("VM", "앱 내 플레이어 재생 처리 예외: ${t.message ?: t.javaClass.simpleName}")
         }
@@ -917,6 +1164,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
     fun clearStt() {
         resetSegmentBuffer()
+        clearTranscript()
         _sttState.value = SttState()
         _streamingStt.value = false
         _detectedLang.value = null
@@ -945,6 +1193,8 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             sourceLangProvider = { _sourceLang.value.code }
         ) { original, translated, isFinal ->
             _subtitle.value = SubtitleCue(original, translated, isFinal)
+            // v0.9.3: 확정 문장을 대본 타임라인에도 기록
+            if (isFinal) recordPipelineTranscript(original, translated)
         }
         pipeline?.setSpeedCorrection(_speedCorrection.value)
     }

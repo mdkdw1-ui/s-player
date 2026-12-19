@@ -13,6 +13,8 @@ object WebPrefs {
     private const val KEY_HISTORY = "history"
     private const val KEY_BOOKMARKS = "bookmarks"
     private const val KEY_DESKTOP_UA = "desktop_ua"
+    private const val KEY_PIP_ENABLED = "pip_enabled"
+    private const val KEY_BG_AUDIO = "background_audio"
     private const val MAX_HISTORY = 100
 
     data class HistoryItem(val url: String, val title: String, val time: Long)
@@ -107,6 +109,25 @@ object WebPrefs {
     fun setDesktopUA(context: Context, enabled: Boolean) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit().putBoolean(KEY_DESKTOP_UA, enabled).apply()
+    }
+
+    // ===== v0.9.3: PIP 자동 전환 / 백그라운드 오디오 유지 =====
+    fun isPipEnabled(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_PIP_ENABLED, false)
+
+    fun setPipEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_PIP_ENABLED, enabled).apply()
+    }
+
+    fun isBackgroundAudioEnabled(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_BG_AUDIO, false)
+
+    fun setBackgroundAudioEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_BG_AUDIO, enabled).apply()
     }
 
     // ===== 유틸 =====

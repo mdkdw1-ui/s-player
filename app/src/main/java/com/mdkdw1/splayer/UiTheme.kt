@@ -69,6 +69,15 @@ object SPalette {
     val ButtonGradient: List<Color> = listOf(Indigo, Violet)
     val BorderTop = Color(0x66A5B4FC)
     val BorderBottom = Color(0x1AFFFFFF)
+
+    // v0.9.3 글래스 토큰
+    val GlassPanelTop = Color(UiStyle.GLASS_PANEL_TOP)
+    val GlassPanelBottom = Color(UiStyle.GLASS_PANEL_BOTTOM)
+    val Teal = Color(UiStyle.ACCENT_TEAL)
+    val Rose = Color(UiStyle.ACCENT_ROSE)
+    val Mint = Color(UiStyle.ACCENT_MINT)
+    val GlassGradient: List<Color> = listOf(GlassPanelTop, GlassPanelBottom)
+    val AccentBorder: List<Color> = UiStyle.accentBorderStops().map { Color(it) }
 }
 
 private val SPlayerDarkScheme = darkColorScheme(
@@ -327,5 +336,100 @@ fun PanelSectionLabel(text: String, modifier: Modifier = Modifier) {
         fontSize = 11.sp,
         fontWeight = FontWeight.SemiBold,
         letterSpacing = 0.2.sp
+    )
+}
+
+// ============================================================================
+// v0.9.3 디자인 고급화 — 다크 글래스 카드 · 미세 그라디언트 보더 · 펄스 배지
+// ============================================================================
+
+/**
+ * v0.9.3 다크 글래스 카드: 딥 스페이스 그라디언트 + 얕은 그림자 + 미세 그라디언트 보더.
+ */
+@Composable
+fun SPlayerGlassCard(
+    modifier: Modifier = Modifier,
+    shape: RoundedCornerShape = RoundedCornerShape(18.dp),
+    gradient: List<Color> = SPalette.GlassGradient,
+    borderColors: List<Color> = SPalette.AccentBorder,
+    elevation: Dp = 8.dp,
+    spotColor: Color = SPalette.Sky,
+    contentPadding: PaddingValues = PaddingValues(12.dp),
+    content: @Composable ColumnScope.() -> Unit
+) {
+    Column(
+        modifier = modifier
+            .shadow(
+                elevation = elevation,
+                shape = shape,
+                clip = false,
+                ambientColor = Color.Black,
+                spotColor = spotColor
+            )
+            .clip(shape)
+            .background(Brush.verticalGradient(gradient))
+            .border(1.dp, Brush.verticalGradient(borderColors), shape)
+            .padding(contentPadding),
+        content = content
+    )
+}
+
+/** v0.9.3 상태별 펄스 점 배지 (듣는 중/인식 중/번역 중/LIVE). */
+@Composable
+fun PulseStatusBadge(
+    text: String,
+    tint: Color,
+    modifier: Modifier = Modifier,
+    active: Boolean = true,
+    fontSize: Int = 10
+) {
+    val transition = rememberInfiniteTransition(label = "pulseBadge")
+    val alpha by transition.animateFloat(
+        initialValue = 0.35f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 700, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "pulseBadgeAlpha"
+    )
+    val shape = RoundedCornerShape(50)
+    Row(
+        modifier = modifier
+            .clip(shape)
+            .background(Color(0x660B1126))
+            .border(1.dp, tint.copy(alpha = 0.45f), shape)
+            .padding(horizontal = 8.dp, vertical = 3.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            modifier = Modifier
+                .size(6.dp)
+                .clip(RoundedCornerShape(50))
+                .background(tint.copy(alpha = if (active) alpha else 0.5f))
+        )
+        Spacer(Modifier.width(5.dp))
+        Text(
+            text = text,
+            color = tint,
+            fontSize = fontSize.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1
+        )
+    }
+}
+
+/** v0.9.3 얇은 그라디언트 구분선. */
+@Composable
+fun GradientDivider(modifier: Modifier = Modifier) {
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(1.dp)
+            .background(
+                Brush.horizontalGradient(
+                    listOf(Color(0x00A5B4FC), Color(0x66A5B4FC), Color(0x2238BDF8), Color(0x00FFFFFF))
+                )
+            )
     )
 }

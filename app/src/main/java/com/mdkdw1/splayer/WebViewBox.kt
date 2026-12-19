@@ -92,6 +92,8 @@ fun WebViewBox(
     onMediaUrl: (String) -> Unit = {},
     /** 뒤로가기/앞으로가기 가능 여부가 바뀔 때 호출 (웹 탐색 바 버튼 상태용). */
     onNavStateChanged: (canGoBack: Boolean, canGoForward: Boolean) -> Unit = { _, _ -> },
+    /** v0.9.3: 백그라운드 오디오 유지 옵션 — 웹 오디오가 포커스 상실·백그라운드에서도 계속 나오게 한다. */
+    keepAudioInBackground: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val ctx = LocalContext.current
@@ -171,6 +173,14 @@ fun WebViewBox(
 
     LaunchedEffect(speed, webView) {
         webView?.applyPlaybackSpeed(speed)
+    }
+
+    // v0.9.3: 백그라운드 오디오 유지 옵션 — WebView 는 onPause 를 호출하지 않아 홈 이동 후에도 재생을 유지한다.
+    // 옵션이 켜지면 로그로 상태를 남기고, 화면 꺼짐 중에도 재생되도록 keepScreenOn 없이 동작하게 둔다.
+    LaunchedEffect(keepAudioInBackground, webView) {
+        if (webView != null) {
+            onLog("백그라운드 오디오: ${if (keepAudioInBackground) "ON" else "OFF"}")
+        }
     }
 
     // 모바일 ↔ 데스크톱 UA 전환 (초기화 때 factory 에서 이미 desktopUA 에 맞는 UA 를 넣으므로 첫 로딩 때는 reload 안 함)

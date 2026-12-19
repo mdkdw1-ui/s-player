@@ -1,5 +1,6 @@
 package com.mdkdw1.splayer
 
+import android.animation.ObjectAnimator
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -80,6 +81,11 @@ class FloatingSubtitleService : Service() {
         private var pendingStatus: String? = null
 
         @Volatile
+        private var pendingLiveStage: String = ""
+        @Volatile
+        private var pendingLiveStageMessage: String = ""
+
+        @Volatile
         var isRunning: Boolean = false
             private set
 
@@ -134,6 +140,41 @@ class FloatingSubtitleService : Service() {
             svc.mainHandler.post {
                 svc.speedCorrection = SpeedCorrection.normalize(speed)
                 svc.applySpeedButton()
+            }
+        }
+
+        /**
+         * v0.9.3: 플로팅 자막창 헤더에도 실시간 자막 엔진 상태(듣는 중/인식 중/번역 중/오류)를 표시한다.
+         */
+        fun updateLiveStage(stage: String, message: String = "") {
+            pendingLiveStage = stage
+            pendingLiveStageMessage = message
+            val svc = instance ?: return
+            svc.mainHandler.post { svc.applyLiveStage(stage, message) }
+        }
+
+        /**
+         * v0.9.3: 플레이어 화면의 자막 스타일(이중 자막 토글·줄 수)을 실행 중인 플로팅 창과 동기화한다.
+         */
+        fun syncSubtitleStyle(style: SubtitleStyleConfig) {
+            val svc = instance ?: return
+            svc.mainHandler.post {
+                try {
+                    val s = style.normalized()
+                    svc.maxLines = s.maxLines.coerceIn(1, 4)
+                    svc.applyMaxLines()
+                    if (!s.dualSubtitle && svc.displayMode == DisplayMode.DUAL) {
+                        svc.displayMode = DisplayMode.TRANSLATED_ONLY
+                        svc.applyDisplayMode()
+                    } else if (s.dualSubtitle && svc.displayMode == DisplayMode.TRANSLATED_ONLY) {
+                        svc.displayMode = DisplayMode.DUAL
+                        svc.applyDisplayMode()
+                    }
+                    svc.modeBtn?.text = svc.modeLabel()
+                    svc.savePrefs()
+                } catch (t: Throwable) {
+                    LogBus.log(TAG, "스타일 동기화 예외: ${t.message}")
+                }
             }
         }
 
@@ -199,6 +240,13 @@ class FloatingSubtitleService : Service() {
     private var lockBtn: TextView? = null
     private var statusBadgeView: TextView? = null
     private var logToggleBtn: TextView? = null
+    private var widthDownBtn: TextView? = null
+    private var widthUpBtn: TextView? = null
+    private var windowOpacityBtn: TextView? = null
+    private var maxLinesBtn: TextView? = null
+    private var liveStageView: TextView? = null
+    private var feedbackView: TextView? = null
+    private var liveStageAnimator: ObjectAnimator? = null
     private var logPanel: LinearLayout? = null
     private var logScroll: ScrollView? = null
     private var logTextView: TextView? = null
@@ -215,6 +263,22 @@ class FloatingSubtitleService : Service() {
     // 외부 브라우저/앱 배속 재생 역배속 보정 값 (1.0x ~ 4.0x)
     private var speedCorrection: Float = 1.0f
     private var idleWaiting: Boolean = false
+    // v0.9.3: 리사이즈·투명도·스냅·줄 수·실시간 상태 피드백
+    private var windowWidthFraction: Float = FloatingWindowPolicy.DEFAULT_WIDTH_FRACTION
+    private var windowOpacity: Float = FloatingWindowPolicy.DEFAULT_OPACITY
+    private var snapSide: FloatingWindowPolicy.SnapSide = FloatingWindowPolicy.SnapSide.CENTER
+    private var maxLines: Int = FloatingWindowPolicy.DEFAULT_MAX_LINES
+    private var liveStage: String = ""
+    private var liveStageMessage: String = ""
+
+    private val feedbackHideRunnable = Runnable {
+        feedbackView?.let { tv ->
+            tv.animate().cancel()
+            tv.animate().alpha(0f).setDuration(250).withEndAction {
+                if (feedbackView === tv) tv.visibility = View.GONE
+            }.start()
+        }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -227,6 +291,8 @@ class FloatingSubtitleService : Service() {
         setupOverlayWindow()
         LogBus.addListener(logListener)
         pendingCue?.let { postUpdate(it) }
+        // v0.9.3: 마지막 실시간 상태 복원
+        applyLiveStage(pendingLiveStage.ifBlank { liveStage }, pendingLiveStageMessage.ifBlank { liveStageMessage })
         LogBus.log(TAG, "플로팅 자막창 시작")
     }
 
@@ -263,6 +329,16 @@ class FloatingSubtitleService : Service() {
         speedCorrection = StretchPrefs.load(this)
         slimMode = p.getBoolean("slim_mode", false)
         logVisible = p.getBoolean("show_log", false)
+        // v0.9.3: 리사이즈·투명도·스냅·줄 수 복원
+        windowWidthFraction = FloatingWindowPolicy.clampWidthFraction(
+            p.getFloat("width_fraction", FloatingWindowPolicy.DEFAULT_WIDTH_FRACTION)
+        )
+        windowOpacity = p.getFloat("window_opacity", FloatingWindowPolicy.DEFAULT_OPACITY)
+            .let { if (it.isNaN()) FloatingWindowPolicy.DEFAULT_OPACITY else it.coerceIn(0.3f, 1.0f) }
+        snapSide = FloatingWindowPolicy.snapSideFromName(
+            p.getString("snap_side", FloatingWindowPolicy.SnapSide.CENTER.name)
+        )
+        maxLines = p.getInt("max_lines", FloatingWindowPolicy.DEFAULT_MAX_LINES).coerceIn(1, 4)
     }
 
     private fun savePrefs() {
@@ -272,6 +348,10 @@ class FloatingSubtitleService : Service() {
             .putString("display_mode", displayMode.name)
             .putBoolean("slim_mode", slimMode)
             .putBoolean("show_log", logVisible)
+            .putFloat("width_fraction", windowWidthFraction)
+            .putFloat("window_opacity", windowOpacity)
+            .putString("snap_side", snapSide.name)
+            .putInt("max_lines", maxLines)
             .apply()
     }
 
@@ -312,7 +392,8 @@ class FloatingSubtitleService : Service() {
             WindowManager.LayoutParams.TYPE_PHONE
         }
 
-        val widthPx = (resources.displayMetrics.widthPixels * 0.92f).roundToInt()
+        val screenWidthPx = resources.displayMetrics.widthPixels
+        val widthPx = FloatingWindowPolicy.widthPx(screenWidthPx, windowWidthFraction)
         params = WindowManager.LayoutParams(
             widthPx,
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -322,7 +403,8 @@ class FloatingSubtitleService : Service() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-            x = 0
+            x = if (snapSide == FloatingWindowPolicy.SnapSide.CENTER) 0
+            else FloatingWindowPolicy.snapX(snapSide, screenWidthPx, widthPx, dp(4))
             y = dp(72)
         }
 
@@ -406,6 +488,37 @@ class FloatingSubtitleService : Service() {
             rootView?.background = buildBackgroundDrawable()
         }
 
+        // ===== v0.9.3: 리사이즈(−/＋) · 창 투명도 · 자막 줄 수 =====
+        widthDownBtn = makeControlButton("폭−") {
+            windowWidthFraction = FloatingWindowPolicy.stepWidthFraction(
+                windowWidthFraction, -FloatingWindowPolicy.WIDTH_STEP
+            )
+            applyWindowMetrics()
+            savePrefs()
+            showTransientFeedback(FloatingWindowPolicy.resizeFeedback(windowWidthFraction))
+        }
+        widthUpBtn = makeControlButton("폭+") {
+            windowWidthFraction = FloatingWindowPolicy.stepWidthFraction(
+                windowWidthFraction, FloatingWindowPolicy.WIDTH_STEP
+            )
+            applyWindowMetrics()
+            savePrefs()
+            showTransientFeedback(FloatingWindowPolicy.resizeFeedback(windowWidthFraction))
+        }
+        windowOpacityBtn = makeControlButton("투명") {
+            windowOpacity = FloatingWindowPolicy.nextOpacity(windowOpacity)
+            applyWindowOpacity()
+            savePrefs()
+            showTransientFeedback(FloatingWindowPolicy.opacityFeedback(windowOpacity))
+        }
+        maxLinesBtn = makeControlButton(FloatingWindowPolicy.maxLinesLabel(maxLines)) {
+            maxLines = FloatingWindowPolicy.nextMaxLines(maxLines)
+            maxLinesBtn?.text = FloatingWindowPolicy.maxLinesLabel(maxLines)
+            applyMaxLines()
+            savePrefs()
+            showTransientFeedback(FloatingWindowPolicy.linesFeedback(maxLines))
+        }
+
         lockBtn = makeControlButton("🔒") {
             setTouchLocked(!touchLocked)
         }
@@ -450,8 +563,21 @@ class FloatingSubtitleService : Service() {
             setPadding(dp(6), 0, dp(4), 0)
         }
 
+        // v0.9.3: 실시간 자막 엔진 상태 피드백 배지 (듣는 중/인식 중/번역 중/오류)
+        liveStageView = TextView(this).apply {
+            text = ""
+            setTextColor(Color.rgb(110, 231, 183))
+            textSize = 10f
+            setTypeface(typeface, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            setPadding(dp(7), dp(2), dp(7), dp(2))
+            background = capsuleDrawable(Color.argb(70, 11, 17, 38), Color.argb(120, 165, 180, 252))
+            visibility = View.GONE
+        }
+
         header.addView(title)
         header.addView(statusBadgeView)
+        header.addView(liveStageView)
         header.addView(waitingView)
         controls.addView(speedBadgeView)
         controls.addView(speedBtn)
@@ -459,6 +585,10 @@ class FloatingSubtitleService : Service() {
         controls.addView(decBtn)
         controls.addView(incBtn)
         controls.addView(opacityBtn)
+        controls.addView(widthDownBtn)
+        controls.addView(widthUpBtn)
+        controls.addView(windowOpacityBtn)
+        controls.addView(maxLinesBtn)
         controls.addView(logToggleBtn)
         controls.addView(lockBtn)
         controls.addView(closeBtn)
@@ -476,6 +606,8 @@ class FloatingSubtitleService : Service() {
         applySpeedButton()
         applySlimMode()
         applyStatus(pendingStatus)
+        applyWindowOpacity()
+        maxLinesBtn?.text = FloatingWindowPolicy.maxLinesLabel(maxLines)
 
         // === 자막 텍스트 영역 ===
         // 이전 문맥 줄(↳ 직전 확정 번역문): 흐릿하고 작게, 한 줄만 위에 표시 후 잠시 뒤 페이드아웃
@@ -521,12 +653,27 @@ class FloatingSubtitleService : Service() {
         }
 
         applyFontSizes()
+        applyMaxLines()
+
+        // v0.9.3: 폭/투명도/스냅/줄 수 변경 시 잠깐 나타났다 사라지는 상태 피드백
+        feedbackView = TextView(this).apply {
+            text = ""
+            setTextColor(Color.rgb(224, 242, 254))
+            textSize = 10f
+            setTypeface(typeface, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            setPadding(dp(10), dp(3), dp(10), dp(3))
+            background = capsuleDrawable(Color.argb(120, 56, 189, 248), Color.argb(90, 165, 180, 252), radiusDp = 10)
+            visibility = View.GONE
+            alpha = 0f
+        }
 
         container.addView(header)
         container.addView(previousContextTextView)
         container.addView(originalTextView)
         container.addView(translatedTextView)
         container.addView(nextPreviewTextView)
+        container.addView(feedbackView)
 
         // === 실시간 로그 콘솔 (헤더의 [로그] 캡슐 토글로 표시/숨김) ===
         // 반투명 다크 콘솔: 최근 로그 자동 스크롤 + 복사 버튼. 높이는 대략 12~14줄 가시 영역.
@@ -744,6 +891,83 @@ class FloatingSubtitleService : Service() {
         nextPreviewTextView?.textSize = (fontSizeSp * 0.62f).coerceAtLeast(10f)
     }
 
+    /** v0.9.3: 자막 최대 줄 수 적용(1~4줄). */
+    private fun applyMaxLines() {
+        translatedTextView?.let { tv ->
+            tv.maxLines = maxLines.coerceIn(1, 4)
+            tv.ellipsize = TextUtils.TruncateAt.END
+        }
+    }
+
+    /** v0.9.3: 리사이즈·스냅을 창 레이아웃에 반영. */
+    private fun applyWindowMetrics() {
+        val lp = params ?: return
+        val screenW = resources.displayMetrics.widthPixels
+        val width = FloatingWindowPolicy.widthPx(screenW, windowWidthFraction)
+        lp.width = width
+        lp.x = if (snapSide == FloatingWindowPolicy.SnapSide.CENTER) 0
+        else FloatingWindowPolicy.snapX(snapSide, screenW, width, dp(4))
+        try {
+            windowManager?.updateViewLayout(windowRootView ?: rootView, lp)
+        } catch (e: Exception) {
+            LogBus.log(TAG, "창 크기 변경 실패: ${e.message}")
+        }
+    }
+
+    /** v0.9.3: 창 전체 투명도 반영. */
+    private fun applyWindowOpacity() {
+        rootView?.alpha = windowOpacity.coerceIn(0.3f, 1.0f)
+    }
+
+    /** v0.9.3: 실시간 자막 엔진 상태 배지를 헤더에 표시하고 듣는 중이면 펄스 애니메이션. */
+    private fun applyLiveStage(stage: String, message: String) {
+        liveStage = stage
+        liveStageMessage = message
+        val v = liveStageView ?: return
+        val label = FloatingWindowPolicy.liveStageLabel(stage, message)
+        if (label == null) {
+            v.visibility = View.GONE
+            stopLivePulse()
+            return
+        }
+        v.text = label
+        v.setTextColor(FloatingWindowPolicy.liveStageColor(stage))
+        v.background = capsuleDrawable(Color.argb(70, 11, 17, 38), Color.argb(120, 165, 180, 252))
+        v.visibility = View.VISIBLE
+        startLivePulse(v)
+    }
+
+    private fun startLivePulse(view: View) {
+        try {
+            liveStageAnimator?.cancel()
+            liveStageAnimator = ObjectAnimator.ofFloat(view, View.ALPHA, 0.45f, 1.0f).apply {
+                duration = 700L
+                repeatCount = ObjectAnimator.INFINITE
+                repeatMode = ObjectAnimator.REVERSE
+                start()
+            }
+        } catch (_: Throwable) {}
+    }
+
+    private fun stopLivePulse() {
+        try {
+            liveStageAnimator?.cancel()
+        } catch (_: Throwable) {}
+        liveStageAnimator = null
+        liveStageView?.alpha = 1f
+    }
+
+    /** v0.9.3: 폭·투명도·스냅·줄 수 변경을 헤더 아래 1줄 피드백으로 잠깐 보여준다. */
+    private fun showTransientFeedback(message: String) {
+        val tv = feedbackView ?: return
+        mainHandler.removeCallbacks(feedbackHideRunnable)
+        tv.animate().cancel()
+        tv.text = message
+        tv.alpha = 1f
+        tv.visibility = View.VISIBLE
+        mainHandler.postDelayed(feedbackHideRunnable, 1600L)
+    }
+
     private fun applyDisplayMode() {
         val hasOrig = !originalTextView?.text.isNullOrBlank()
         val hasTrans = !translatedTextView?.text.isNullOrBlank()
@@ -787,26 +1011,51 @@ class FloatingSubtitleService : Service() {
         var startRawY = 0f
         var initX = 0
         var initY = 0
+        var moved = false
 
         target.setOnTouchListener { _, event ->
             if (touchLocked) return@setOnTouchListener false
             val lp = params ?: return@setOnTouchListener false
+            val screenW = resources.displayMetrics.widthPixels
+            val winW = lp.width
             when (event.action) {
                 MotionEvent.ACTION_DOWN -> {
                     startRawX = event.rawX
                     startRawY = event.rawY
                     initX = lp.x
                     initY = lp.y
+                    moved = false
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    lp.x = initX + (event.rawX - startRawX).roundToInt()
+                    val dx = event.rawX - startRawX
+                    val dy = event.rawY - startRawY
+                    if (kotlin.math.abs(dx) > dp(3) || kotlin.math.abs(dy) > dp(3)) moved = true
+                    lp.x = FloatingWindowPolicy.clampX(initX + dx.roundToInt(), screenW, winW, dp(4))
                     // Gravity.BOTTOM 이므로 Y는 반대 방향
-                    lp.y = (initY - (event.rawY - startRawY).roundToInt()).coerceAtLeast(dp(8))
+                    lp.y = (initY - dy.roundToInt()).coerceAtLeast(dp(8))
                     try {
                         windowManager?.updateViewLayout(windowRootView ?: rootView, lp)
                     } catch (_: Exception) {}
                     true
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (moved) {
+                        // v0.9.3: 드래그를 놓는 순간 왼쪽/가운데/오른쪽 중 가까운 쪽으로 스냅
+                        snapSide = FloatingWindowPolicy.nearestSnap(lp.x, screenW, winW)
+                        lp.x = FloatingWindowPolicy.snapX(snapSide, screenW, winW, dp(4))
+                        try {
+                            windowManager?.updateViewLayout(windowRootView ?: rootView, lp)
+                        } catch (_: Exception) {}
+                        savePrefs()
+                        showTransientFeedback(FloatingWindowPolicy.snapFeedback(snapSide))
+                        LogBus.log(TAG, "창 스냅 → ${snapSide.label}")
+                    }
+                    moved
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    moved = false
+                    false
                 }
                 else -> false
             }
@@ -882,8 +1131,16 @@ class FloatingSubtitleService : Service() {
         waitingView = null
         statusBadgeView = null
         previousContextTextView = null
+        liveStageView = null
+        feedbackView = null
+        stopLivePulse()
         mainHandler.removeCallbacks(contextFadeRunnable)
+        mainHandler.removeCallbacks(feedbackHideRunnable)
         logToggleBtn = null
+        widthDownBtn = null
+        widthUpBtn = null
+        windowOpacityBtn = null
+        maxLinesBtn = null
         logPanel = null
         logScroll = null
         logTextView = null

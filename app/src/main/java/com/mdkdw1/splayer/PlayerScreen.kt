@@ -14,6 +14,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.layout.*
@@ -92,6 +93,15 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
     val videoRevealSignal by vm.videoRevealSignal.collectAsState()
     val liveCaption by vm.liveCaption.collectAsState()
     val pcmLiveEnabled by vm.pcmLiveEnabled.collectAsState()
+    // ===== v0.9.3 신규 상태 =====
+    val subtitleStyle by vm.subtitleStyle.collectAsState()
+    val watchHistory by vm.watchHistory.collectAsState()
+    val resumeStartPositionMs by vm.resumeStartPositionMs.collectAsState()
+    val resumeBannerMs by vm.resumeBannerMs.collectAsState()
+    val playRestartToken by vm.playRestartToken.collectAsState()
+    val transcriptEntries by vm.transcriptEntries.collectAsState()
+    val pipEnabled by vm.pipEnabled.collectAsState()
+    val backgroundAudioEnabled by vm.backgroundAudioEnabled.collectAsState()
 
     // v0.8.9: 무음/로컬 모드에서 실시간 자막 파이프라인이 작동 중임을 보여주는 상태 배지 문구
     val liveStatusText = if (pcmLiveEnabled || liveCaption.active) {
@@ -111,6 +121,10 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
     var sourceLangMenuOpen by remember { mutableStateOf(false) }
     var historyPanelOpen by remember { mutableStateOf(false) }
     var bookmarkPanelOpen by remember { mutableStateOf(false) }
+    // v0.9.3: 자막 스타일/최근 시청/대본 내보내기 다이얼로그
+    var styleDialogOpen by remember { mutableStateOf(false) }
+    var recentDialogOpen by remember { mutableStateOf(false) }
+    var transcriptDialogOpen by remember { mutableStateOf(false) }
     // v0.8.7~0.8.8: 웹·로컬 모두 히어로 카드·배속 슬라이더·옵션 칩/자막 패널은 기본 접힘 (상단 ⚙ / ⋮ 로만 펼침)
     var webToolsExpanded by remember { mutableStateOf(WebLayoutPolicy.WEB_TOOLS_DEFAULT_EXPANDED) }
 
@@ -130,6 +144,46 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
 
     val showToast: (String) -> Unit = { msg ->
         android.widget.Toast.makeText(ctx, msg, android.widget.Toast.LENGTH_SHORT).show()
+    }
+
+    // v0.9.3: 대본 내보내기/공유 헬퍼
+    val shareExported: (java.io.File?, TranscriptFormat) -> Unit = { file, fmt ->
+        if (file == null) {
+            showToast("내보낼 자막이 없습니다")
+        } else {
+            val intent = TranscriptFileStore.buildShareIntent(ctx, file, fmt)
+            if (intent == null) {
+                showToast("공유 준비 실패")
+            } else {
+                try {
+                    ctx.startActivity(android.content.Intent.createChooser(intent, "자막 공유 (${file.name})"))
+                } catch (e: Exception) {
+                    LogBus.log("UI", "대본 공유 실패: ${e.message}")
+                    showToast("공유할 앱이 없습니다")
+                }
+            }
+        }
+    }
+    val exportSrtSave: () -> Unit = {
+        val f = vm.exportTranscriptSrt()
+        showToast(if (f != null) "SRT 저장: ${f.name}" else "내보낼 자막이 없습니다")
+    }
+    val exportTxtSave: () -> Unit = {
+        val f = vm.exportTranscriptTxt()
+        showToast(if (f != null) "TXT 저장: ${f.name}" else "내보낼 자막이 없습니다")
+    }
+    val exportSrtShare: () -> Unit = { shareExported(vm.exportTranscriptSrt(), TranscriptFormat.SRT) }
+    val exportTxtShare: () -> Unit = { shareExported(vm.exportTranscriptTxt(), TranscriptFormat.TXT) }
+    val enterPipNow: () -> Unit = {
+        if (!pipEnabled) {
+            showToast("PIP 옵션을 먼저 켜세요")
+        } else if (!PipHelper.canEnterNow(ctx, PipHelper.fromContext(ctx))) {
+            showToast(PlaybackFeaturePolicy.pipUnsupportedText())
+        } else if (PipHelper.enter(PipHelper.fromContext(ctx))) {
+            showToast("PIP 모드로 전환")
+        } else {
+            showToast("PIP 전환 실패")
+        }
     }
 
     // 권한 게이트: ① 오버레이 → ② RECORD_AUDIO(필수) → ③ 알림(13+, 선택) → ④ MediaProjection.
@@ -299,6 +353,33 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                         DropdownMenuItem(
                             text = { Text("캐시 목록") },
                             onClick = { cachePanelOpen = true; moreMenuOpen = false }
+                        )
+                        // ===== v0.9.3: 최근 시청 · 자막 스타일 · 대본 내보내기 · PIP/백오디오 =====
+                        DropdownMenuItem(
+                            text = { Text("🕘 최근 시청·이어보기 (${watchHistory.size})") },
+                            onClick = { recentDialogOpen = true; moreMenuOpen = false }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("🎨 자막 스타일") },
+                            onClick = { styleDialogOpen = true; moreMenuOpen = false }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("📄 자막 대본 내보내기 (${transcriptEntries.size}줄)") },
+                            onClick = { transcriptDialogOpen = true; moreMenuOpen = false }
+                        )
+                        DropdownMenuItem(
+                            text = { Text(PlaybackFeaturePolicy.pipChipLabel(pipEnabled)) },
+                            onClick = { vm.togglePip(); moreMenuOpen = false }
+                        )
+                        if (pipEnabled) {
+                            DropdownMenuItem(
+                                text = { Text("🪟 지금 PIP 전환") },
+                                onClick = { moreMenuOpen = false; enterPipNow() }
+                            )
+                        }
+                        DropdownMenuItem(
+                            text = { Text(PlaybackFeaturePolicy.backgroundAudioChipLabel(backgroundAudioEnabled)) },
+                            onClick = { vm.toggleBackgroundAudio(); moreMenuOpen = false }
                         )
                         HorizontalDivider()
                         if (mode == PlayerMode.WEBVIEW) {
@@ -509,6 +590,7 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                 sttSegments = sttState.segments.size,
                 onOpenStt = { sttPanelOpen = true },
                 onBackToWeb = { vm.setMode(PlayerMode.WEBVIEW) },
+                onOpenStyle = { styleDialogOpen = true },
                 liveStatusText = liveStatusText,
                 liveStatusIsError = liveStatusIsError
             )
@@ -717,15 +799,7 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                     modifier = Modifier.weight(1f)
                 )
                 if (externalLiveOn) {
-                    GlassBadge(
-                        text = "LIVE",
-                        tint = SPalette.LiveGreen,
-                        dotColor = SPalette.LiveGreen,
-                        dotAlpha = liveDotAlpha,
-                        background = Color(0x4D052E22),
-                        borderColor = Color(0x6634D399),
-                        fontSize = 11
-                    )
+                    PulseStatusBadge(text = "LIVE", tint = SPalette.LiveGreen, fontSize = 11)
                 } else {
                     GlassBadge(
                         text = "대기",
@@ -849,6 +923,38 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
             }
         }
 
+        }
+
+        // ===== v0.9.3 신규 도구 카드: 자막 스타일 · 최근 시청 이어보기 · 재생 옵션 =====
+        if (WebLayoutPolicy.showExpandedControls(webMode, webToolsExpanded, sttPanelOpen)) {
+            SubtitleStyleCard(
+                style = subtitleStyle,
+                onFontScale = { vm.setSubtitleFontScale(it) },
+                onCycleFontScale = { vm.cycleSubtitleFontScale() },
+                onBackgroundOpacity = { vm.setSubtitleBackgroundOpacity(it) },
+                onCycleBackground = { vm.cycleSubtitleBackgroundOpacity() },
+                onCyclePosition = { vm.cycleSubtitlePosition() },
+                onCycleMaxLines = { vm.cycleSubtitleMaxLines() },
+                onToggleDual = { vm.toggleDualSubtitle() },
+                onReset = { vm.resetSubtitleStyle() },
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)
+            )
+            RecentWatchCard(
+                history = watchHistory,
+                onPlay = { entry -> vm.playWatchEntry(entry, restart = false) },
+                onRestart = { entry -> vm.playWatchEntry(entry, restart = true) },
+                onRemove = { entry -> vm.removeWatchEntry(entry.url) },
+                onClear = { vm.clearWatchHistory() },
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)
+            )
+            PlaybackOptionsCard(
+                pipEnabled = pipEnabled,
+                backgroundAudioEnabled = backgroundAudioEnabled,
+                onTogglePip = { vm.togglePip() },
+                onToggleBackgroundAudio = { vm.toggleBackgroundAudio() },
+                onEnterPipNow = { enterPipNow() },
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)
+            )
         }
 
         // ===== 모델 저장 폴더 미지정 안내 (v0.8.8: 로컬 모드도 기본 숨김 — ⚙/⋮ 펼침 시에만) =====
@@ -1022,6 +1128,35 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                     selected = externalLiveOn,
                     onClick = { if (externalLiveOn) vm.stopCapture() else beginExternalLive() },
                     label = if (externalLiveOn) "● 이 화면 자막 LIVE" else "🎙️ 이 화면 자막",
+                    fontSize = 11,
+                    height = 30.dp
+                )
+                // v0.9.3: PIP · 백그라운드 오디오 · 자막 스타일 빠른 설정
+                GlassSelectChip(
+                    selected = pipEnabled,
+                    onClick = { vm.togglePip() },
+                    label = PlaybackFeaturePolicy.pipChipLabel(pipEnabled),
+                    fontSize = 11,
+                    height = 30.dp
+                )
+                GlassSelectChip(
+                    selected = backgroundAudioEnabled,
+                    onClick = { vm.toggleBackgroundAudio() },
+                    label = PlaybackFeaturePolicy.backgroundAudioChipLabel(backgroundAudioEnabled),
+                    fontSize = 11,
+                    height = 30.dp
+                )
+                GlassSelectChip(
+                    selected = false,
+                    onClick = { styleDialogOpen = true },
+                    label = "🎨 자막 스타일",
+                    fontSize = 11,
+                    height = 30.dp
+                )
+                GlassSelectChip(
+                    selected = false,
+                    onClick = { recentDialogOpen = true },
+                    label = "🕘 최근 시청 (${watchHistory.size})",
                     fontSize = 11,
                     height = 30.dp
                 )
@@ -1261,6 +1396,10 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                                 }
                             }
 
+                            if (sttState.running || sttState.segments.isNotEmpty() || transcriptEntries.isNotEmpty()) {
+                                Spacer(Modifier.width(4.dp))
+                                CapsuleTextButton("📄 대본", onClick = { transcriptDialogOpen = true }, tint = SPalette.Mint)
+                            }
                             if (!sttState.running && sttState.srtPath != null) {
                                 Spacer(Modifier.width(4.dp))
                                 CapsuleTextButton("공유", onClick = {
@@ -1341,6 +1480,12 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                                 liveStatusIsError = liveStatusIsError,
                                 onPcmSamples16k = { samples, length -> vm.onPcmSamples16k(samples, length) },
                                 onPcmCaptureActive = { active -> vm.onPcmCaptureState(active) },
+                                startPositionMs = resumeStartPositionMs,
+                                restartToken = playRestartToken,
+                                keepAudioInBackground = backgroundAudioEnabled,
+                                subtitleStyle = subtitleStyle,
+                                onDuration = { vm.onDurationChanged(it) },
+                                onSavePosition = { pos, dur -> vm.saveCurrentPlaybackPosition(safeVideoUrl, pos, dur) },
                                 modifier = Modifier.fillMaxSize()
                             )
                         } else {
@@ -1377,44 +1522,49 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                             webCanGoBack = canBack
                             webCanGoForward = canForward
                         },
+                        keepAudioInBackground = backgroundAudioEnabled,
                         modifier = Modifier.fillMaxSize()
                     )
                 }
-                SubtitleOverlay(cue = subtitle)
 
-                // ===== 라이브 자막 오버레이 (재생 중 실시간 자막) =====
+                // ===== 라이브 자막 오버레이 (재생 중 실시간 자막) — v0.9.3 스타일 적용 =====
+                // 타임라인 자막이 준비돼 있으면 그 자막으로, 없으면 실시간 엔진 자막 큐를 한 겹만 그린다.
                 if (subtitleEnabled && currentLiveCue != null) {
-                    Box(modifier = Modifier.fillMaxSize()) {
-                        // 하단 그라디언트 스크림 (아래로 갈수록 어두워짐)
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.BottomCenter)
-                                .fillMaxWidth()
-                                .fillMaxHeight(0.45f)
-                                .background(rememberScrimBrush())
-                        )
+                    SubtitleOverlay(
+                        cue = SubtitleCue(
+                            original = currentLiveCue.original,
+                            translated = currentLiveCue.translated,
+                            isFinal = true
+                        ),
+                        style = subtitleStyle,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else {
+                    SubtitleOverlay(cue = subtitle, style = subtitleStyle, modifier = Modifier.fillMaxSize())
+                }
+
+                // ===== v0.9.3: 이어보기 중 배너 (저장 위치에서 재생 중일 때) =====
+                if (mode == PlayerMode.LOCAL && resumeBannerMs > 0L && !sttPanelOpen) {
+                    Row(
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .padding(top = 46.dp)
+                            .shadow(8.dp, RoundedCornerShape(50), clip = false, ambientColor = Color.Black, spotColor = SPalette.Sky)
+                            .clip(RoundedCornerShape(50))
+                            .background(Color(0xD90B1126))
+                            .border(1.dp, Color(0x6638BDF8), RoundedCornerShape(50))
+                            .padding(start = 12.dp, end = 4.dp, top = 3.dp, bottom = 3.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
                         Text(
-                            text = currentLiveCue.translated.ifBlank { currentLiveCue.original },
-                            color = Color.White,
-                            fontSize = (subtitleSize * 400).sp,
+                            UiStyle.resumeBadgeText(resumeBannerMs),
+                            color = Color(0xFFE0F2FE),
+                            fontSize = 10.sp,
                             fontWeight = FontWeight.Bold,
-                            textAlign = TextAlign.Center,
-                            style = TextStyle(
-                                shadow = Shadow(
-                                    color = Color.Black,
-                                    offset = Offset(0f, 2f),
-                                    blurRadius = 8f
-                                )
-                            ),
-                            modifier = Modifier
-                                .align(Alignment.BottomCenter)
-                                .padding(horizontal = 16.dp, vertical = 28.dp)
-                                .shadow(8.dp, RoundedCornerShape(14.dp), clip = false, ambientColor = Color.Black, spotColor = Color.Black)
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(Brush.verticalGradient(listOf(Color(0xCC0B1126), Color(0xE6000000))))
-                                .border(1.dp, Color(0x33FFFFFF), RoundedCornerShape(14.dp))
-                                .padding(horizontal = 14.dp, vertical = 8.dp)
+                            maxLines = 1
                         )
+                        Spacer(Modifier.width(6.dp))
+                        CapsuleTextButton("처음부터", onClick = { vm.restartCurrentPlayback() }, tint = SPalette.Amber)
                     }
                 }
 
@@ -1683,6 +1833,459 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
             }
         )
     }
+
+    // ===== v0.9.3: 자막 스타일 다이얼로그 =====
+    if (styleDialogOpen) {
+        AlertDialog(
+            onDismissRequest = { styleDialogOpen = false },
+            title = { Text("🎨 자막 스타일") },
+            text = {
+                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                    SubtitleStyleControls(
+                        style = subtitleStyle,
+                        onFontScale = { vm.setSubtitleFontScale(it) },
+                        onCycleFontScale = { vm.cycleSubtitleFontScale() },
+                        onBackgroundOpacity = { vm.setSubtitleBackgroundOpacity(it) },
+                        onCycleBackground = { vm.cycleSubtitleBackgroundOpacity() },
+                        onCyclePosition = { vm.cycleSubtitlePosition() },
+                        onCycleMaxLines = { vm.cycleSubtitleMaxLines() },
+                        onToggleDual = { vm.toggleDualSubtitle() },
+                        onReset = { vm.resetSubtitleStyle() }
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { styleDialogOpen = false }) { Text("닫기") }
+            }
+        )
+    }
+
+    // ===== v0.9.3: 최근 시청·이어보기 다이얼로그 =====
+    if (recentDialogOpen) {
+        AlertDialog(
+            onDismissRequest = { recentDialogOpen = false },
+            title = { Text("🕘 최근 시청 (${watchHistory.size})") },
+            text = {
+                if (watchHistory.isEmpty()) {
+                    Text("최근 시청 기록이 없습니다\n앱 내 플레이어로 영상을 보면 자동 저장됩니다.")
+                } else {
+                    LazyColumn(modifier = Modifier.height(400.dp)) {
+                        items(watchHistory) { entry ->
+                            RecentWatchRow(
+                                entry = entry,
+                                onPlay = {
+                                    vm.playWatchEntry(entry, restart = false)
+                                    recentDialogOpen = false
+                                },
+                                onRestart = {
+                                    vm.playWatchEntry(entry, restart = true)
+                                    recentDialogOpen = false
+                                },
+                                onRemove = { vm.removeWatchEntry(entry.url) }
+                            )
+                            HorizontalDivider(color = Color(0x223B4A78))
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                if (watchHistory.isNotEmpty()) {
+                    TextButton(onClick = { vm.clearWatchHistory() }) { Text("전체 삭제") }
+                } else {
+                    TextButton(onClick = { recentDialogOpen = false }) { Text("닫기") }
+                }
+            },
+            dismissButton = {
+                if (watchHistory.isNotEmpty()) {
+                    TextButton(onClick = { recentDialogOpen = false }) { Text("닫기") }
+                }
+            }
+        )
+    }
+
+    // ===== v0.9.3: 자막 대본(타임라인) 내보내기 다이얼로그 =====
+    if (transcriptDialogOpen) {
+        AlertDialog(
+            onDismissRequest = { transcriptDialogOpen = false },
+            title = { Text("📄 자막 대본 (${transcriptEntries.size}줄)") },
+            text = {
+                Column {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        CapsuleTextButton("💾 SRT 저장", onClick = exportSrtSave, tint = SPalette.Mint)
+                        CapsuleTextButton("📤 SRT 공유", onClick = exportSrtShare, tint = SPalette.Sky)
+                        CapsuleTextButton("💾 TXT 저장", onClick = exportTxtSave, tint = SPalette.Mint)
+                        CapsuleTextButton("📤 TXT 공유", onClick = exportTxtShare, tint = SPalette.Sky)
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    if (transcriptEntries.isEmpty()) {
+                        Text("아직 기록된 자막이 없습니다\n재생 중 자막이 나오면 타임라인이 쌓입니다.")
+                    } else {
+                        LazyColumn(modifier = Modifier.height(300.dp)) {
+                            items(transcriptEntries) { e ->
+                                Column(modifier = Modifier.padding(vertical = 4.dp)) {
+                                    Text(
+                                        "[${ResumePolicy.formatClock(e.startMs)} - ${ResumePolicy.formatClock(e.endMs)}]",
+                                        color = Color.Gray,
+                                        fontSize = 9.sp
+                                    )
+                                    if (e.original.isNotBlank()) {
+                                        Text(e.original, color = Color(0xFFB0D0FF), fontSize = 11.sp)
+                                    }
+                                    if (e.translated.isNotBlank()) {
+                                        Text(e.translated, color = Color.White, fontSize = 13.sp)
+                                    }
+                                }
+                                HorizontalDivider(color = Color(0xFF333333))
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { transcriptDialogOpen = false }) { Text("닫기") }
+            },
+            dismissButton = {
+                if (transcriptEntries.isNotEmpty()) {
+                    TextButton(onClick = { vm.clearTranscript() }) { Text("대본 지우기") }
+                }
+            }
+        )
+    }
+}
+
+// ============================================================================
+// v0.9.3 신규 UI 컴포넌트 — 자막 스타일 · 최근 시청 · 재생 옵션
+// ============================================================================
+
+/** 자막 스타일 설정 컨트롤 (카드·다이얼로그 공용). */
+@Composable
+private fun SubtitleStyleControls(
+    style: SubtitleStyleConfig,
+    onFontScale: (Float) -> Unit,
+    onCycleFontScale: () -> Unit,
+    onBackgroundOpacity: (Float) -> Unit,
+    onCycleBackground: () -> Unit,
+    onCyclePosition: () -> Unit,
+    onCycleMaxLines: () -> Unit,
+    onToggleDual: () -> Unit,
+    onReset: () -> Unit
+) {
+    val st = style.normalized()
+    // 1줄: 이중 자막 토글 · 위치 · 줄 수
+    Row(
+        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        GlassSelectChip(
+            selected = st.dualSubtitle,
+            onClick = onToggleDual,
+            label = if (st.dualSubtitle) "🔤 원문+번역" else "🔤 번역만",
+            fontSize = 10,
+            height = 30.dp
+        )
+        GlassSelectChip(
+            selected = false,
+            onClick = onCyclePosition,
+            label = "📍 ${st.positionLabel()}",
+            fontSize = 10,
+            height = 30.dp
+        )
+        GlassSelectChip(
+            selected = false,
+            onClick = onCycleMaxLines,
+            label = "≡ ${st.maxLinesLabel()}",
+            fontSize = 10,
+            height = 30.dp
+        )
+    }
+    Spacer(Modifier.height(6.dp))
+    // 글자 크기
+    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        GlassSelectChip(
+            selected = false,
+            onClick = onCycleFontScale,
+            label = "Aa ${st.fontScaleLabel()}",
+            fontSize = 10,
+            height = 30.dp
+        )
+        Slider(
+            value = st.fontScale,
+            onValueChange = onFontScale,
+            valueRange = SubtitleStyleConfig.MIN_FONT_SCALE..SubtitleStyleConfig.MAX_FONT_SCALE,
+            colors = SliderDefaults.colors(
+                thumbColor = SPalette.IndigoLight,
+                activeTrackColor = SPalette.Indigo,
+                inactiveTrackColor = Color(0x333B4A78)
+            ),
+            modifier = Modifier.weight(1f).height(32.dp)
+        )
+    }
+    // 배경 투명도
+    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        GlassSelectChip(
+            selected = false,
+            onClick = onCycleBackground,
+            label = "배경 ${st.backgroundLabel()}",
+            fontSize = 10,
+            height = 30.dp
+        )
+        Slider(
+            value = st.backgroundOpacity,
+            onValueChange = onBackgroundOpacity,
+            valueRange = SubtitleStyleConfig.MIN_BACKGROUND_OPACITY..SubtitleStyleConfig.MAX_BACKGROUND_OPACITY,
+            colors = SliderDefaults.colors(
+                thumbColor = SPalette.Teal,
+                activeTrackColor = SPalette.Teal,
+                inactiveTrackColor = Color(0x333B4A78)
+            ),
+            modifier = Modifier.weight(1f).height(32.dp)
+        )
+    }
+    Spacer(Modifier.height(4.dp))
+    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text(
+            UiStyle.subtitleStyleSummary(st),
+            color = SPalette.TextTertiary,
+            fontSize = 9.sp,
+            modifier = Modifier.weight(1f),
+            maxLines = 2
+        )
+        GhostPillButton(text = "초기화", onClick = onReset, height = 28.dp, fontSize = 10)
+    }
+}
+
+/** v0.9.3 자막 스타일 카드 (도구 펼침 시 표시). */
+@Composable
+private fun SubtitleStyleCard(
+    style: SubtitleStyleConfig,
+    onFontScale: (Float) -> Unit,
+    onCycleFontScale: () -> Unit,
+    onBackgroundOpacity: (Float) -> Unit,
+    onCycleBackground: () -> Unit,
+    onCyclePosition: () -> Unit,
+    onCycleMaxLines: () -> Unit,
+    onToggleDual: () -> Unit,
+    onReset: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    SPlayerGlassCard(modifier = modifier) {
+        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                "🎨 자막 스타일",
+                color = SPalette.TextPrimary,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.ExtraBold,
+                modifier = Modifier.weight(1f)
+            )
+            GlassBadge(
+                text = style.normalized().dualLabel(),
+                tint = SPalette.Mint,
+                background = Color(0x3334D399),
+                borderColor = Color(0x5534D399),
+                fontSize = 9,
+                horizontalPadding = 7.dp,
+                verticalPadding = 2.dp
+            )
+        }
+        Spacer(Modifier.height(6.dp))
+        GradientDivider(modifier = Modifier.padding(bottom = 6.dp))
+        SubtitleStyleControls(
+            style = style,
+            onFontScale = onFontScale,
+            onCycleFontScale = onCycleFontScale,
+            onBackgroundOpacity = onBackgroundOpacity,
+            onCycleBackground = onCycleBackground,
+            onCyclePosition = onCyclePosition,
+            onCycleMaxLines = onCycleMaxLines,
+            onToggleDual = onToggleDual,
+            onReset = onReset
+        )
+    }
+}
+
+/** v0.9.3 최근 시청 항목 한 줄. */
+@Composable
+private fun RecentWatchRow(
+    entry: WatchEntry,
+    onPlay: () -> Unit,
+    onRestart: () -> Unit,
+    onRemove: () -> Unit
+) {
+    val resumable = ResumePolicy.shouldResume(entry.positionMs, entry.durationMs)
+    Column(modifier = Modifier.fillMaxWidth().padding(vertical = 5.dp)) {
+        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Column(
+                modifier = Modifier.weight(1f).clickable(onClick = onPlay)
+            ) {
+                Text(
+                    entry.displayTitle(),
+                    color = SPalette.TextPrimary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1
+                )
+                Text(
+                    entry.summaryLabel(),
+                    color = SPalette.TextSecondary,
+                    fontSize = 10.sp,
+                    maxLines = 1
+                )
+            }
+            Spacer(Modifier.width(4.dp))
+            CapsuleTextButton(if (resumable) "▶ 이어보기" else "▶ 재생", onClick = onPlay, tint = SPalette.Sky)
+            Spacer(Modifier.width(4.dp))
+            CapsuleTextButton("↺", onClick = onRestart, tint = SPalette.TextSecondary)
+            Spacer(Modifier.width(4.dp))
+            CapsuleTextButton("✕", onClick = onRemove, tint = SPalette.TextSecondary)
+        }
+        Spacer(Modifier.height(4.dp))
+        LinearProgressIndicator(
+            progress = { entry.progressFraction() },
+            modifier = Modifier.fillMaxWidth().height(3.dp).clip(RoundedCornerShape(50)),
+            color = SPalette.Sky,
+            trackColor = Color(0x333B4A78)
+        )
+    }
+}
+
+/** v0.9.3 최근 시청·이어보기 카드. */
+@Composable
+private fun RecentWatchCard(
+    history: List<WatchEntry>,
+    onPlay: (WatchEntry) -> Unit,
+    onRestart: (WatchEntry) -> Unit,
+    onRemove: (WatchEntry) -> Unit,
+    onClear: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    SPlayerGlassCard(modifier = modifier) {
+        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                "🕘 최근 시청 · 이어보기",
+                color = SPalette.TextPrimary,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.ExtraBold,
+                modifier = Modifier.weight(1f)
+            )
+            GlassBadge(
+                text = "${history.size}개",
+                tint = SPalette.Sky,
+                background = Color(0x3338BDF8),
+                borderColor = Color(0x5538BDF8),
+                fontSize = 9,
+                horizontalPadding = 7.dp,
+                verticalPadding = 2.dp
+            )
+            if (history.isNotEmpty()) {
+                Spacer(Modifier.width(6.dp))
+                CapsuleTextButton("전체 삭제", onClick = onClear, tint = SPalette.Amber)
+            }
+        }
+        Spacer(Modifier.height(4.dp))
+        GradientDivider(modifier = Modifier.padding(bottom = 4.dp))
+        if (history.isEmpty()) {
+            Text(
+                "앱 내 플레이어로 본 영상이 여기에 쌓이고, 놓은 지점부터 이어볼 수 있습니다.",
+                color = SPalette.TextTertiary,
+                fontSize = 10.sp
+            )
+        } else {
+            history.take(4).forEach { entry ->
+                RecentWatchRow(
+                    entry = entry,
+                    onPlay = { onPlay(entry) },
+                    onRestart = { onRestart(entry) },
+                    onRemove = { onRemove(entry) }
+                )
+            }
+            if (history.size > 4) {
+                Text(
+                    "⋮ 더보기에서 전체 ${history.size}개 보기",
+                    color = SPalette.TextTertiary,
+                    fontSize = 9.sp
+                )
+            }
+        }
+    }
+}
+
+/** v0.9.3 PIP · 백그라운드 오디오 유지 옵션 카드. */
+@Composable
+private fun PlaybackOptionsCard(
+    pipEnabled: Boolean,
+    backgroundAudioEnabled: Boolean,
+    onTogglePip: () -> Unit,
+    onToggleBackgroundAudio: () -> Unit,
+    onEnterPipNow: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    SPlayerGlassCard(modifier = modifier) {
+        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                "⚙️ 재생 옵션 · PIP / 백그라운드 오디오",
+                color = SPalette.TextPrimary,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.ExtraBold,
+                modifier = Modifier.weight(1f)
+            )
+            GlassBadge(
+                text = PlaybackFeaturePolicy.optionsSummary(pipEnabled, backgroundAudioEnabled),
+                tint = SPalette.TextSecondary,
+                background = Color(0x33000000),
+                borderColor = Color(0x33A5B4FC),
+                fontSize = 9,
+                horizontalPadding = 7.dp,
+                verticalPadding = 2.dp
+            )
+        }
+        Spacer(Modifier.height(6.dp))
+        GradientDivider(modifier = Modifier.padding(bottom = 6.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            GlassSelectChip(
+                selected = pipEnabled,
+                onClick = onTogglePip,
+                label = PlaybackFeaturePolicy.pipChipLabel(pipEnabled),
+                fontSize = 10,
+                height = 30.dp
+            )
+            if (pipEnabled) {
+                GhostPillButton(
+                    text = "지금 PIP 전환",
+                    onClick = onEnterPipNow,
+                    tint = SPalette.Sky,
+                    height = 30.dp,
+                    fontSize = 10
+                )
+            }
+            GlassSelectChip(
+                selected = backgroundAudioEnabled,
+                onClick = onToggleBackgroundAudio,
+                label = PlaybackFeaturePolicy.backgroundAudioChipLabel(backgroundAudioEnabled),
+                fontSize = 10,
+                height = 30.dp
+            )
+        }
+        Spacer(Modifier.height(4.dp))
+        Text(
+            PlaybackFeaturePolicy.pipStatusText(pipEnabled),
+            color = SPalette.TextTertiary,
+            fontSize = 9.sp
+        )
+        Text(
+            PlaybackFeaturePolicy.backgroundAudioStatusText(backgroundAudioEnabled),
+            color = SPalette.TextTertiary,
+            fontSize = 9.sp
+        )
+    }
 }
 
 
@@ -1708,6 +2311,7 @@ private fun LocalCompactControlBar(
     sttSegments: Int,
     onOpenStt: () -> Unit,
     onBackToWeb: () -> Unit,
+    onOpenStyle: () -> Unit = {},
     liveStatusText: String? = null,
     liveStatusIsError: Boolean = false
 ) {
@@ -1748,15 +2352,20 @@ private fun LocalCompactControlBar(
             height = 30.dp,
             fontSize = 10
         )
+        // v0.9.3: 자막 스타일 빠른 열기 (높이 38dp 유지 — 가로 스크롤 안에서만 늘어남)
+        GlassSelectChip(
+            selected = false,
+            onClick = onOpenStyle,
+            label = "🎨 스타일",
+            fontSize = 10,
+            height = 30.dp
+        )
         if (liveStatusText != null) {
-            GlassBadge(
+            PulseStatusBadge(
                 text = liveStatusText,
                 tint = if (liveStatusIsError) Color(0xFFFCA5A5) else Color(0xFFBAE6FD),
-                dotColor = if (liveStatusIsError) SPalette.LiveRed else SPalette.Sky,
-                background = Color(0x990B1126),
-                fontSize = 10,
-                horizontalPadding = 8.dp,
-                verticalPadding = 2.dp
+                active = !liveStatusIsError,
+                fontSize = 10
             )
         }
         if (sttRunning || sttSegments > 0) {
