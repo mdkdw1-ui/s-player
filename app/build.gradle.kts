@@ -3,6 +3,12 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+val ksFile = file(System.getenv("KEYSTORE_PATH") ?: "release.keystore")
+val ksPassword = System.getenv("KEYSTORE_PASSWORD") ?: ""
+val ksAlias = System.getenv("KEY_ALIAS") ?: ""
+val ksKeyPassword = System.getenv("KEY_PASSWORD") ?: ""
+val hasKeystore = ksFile.exists()
+
 android {
     namespace = "com.mdkdw1.splayer"
     compileSdk = 34
@@ -52,8 +58,24 @@ android {
         }
     }
 
+    signingConfigs {
+        if (hasKeystore) {
+            create("release") {
+                storeFile = ksFile
+                storePassword = ksPassword
+                storeType = "PKCS12"
+                keyAlias = ksAlias
+                keyPassword = ksKeyPassword
+            }
+        }
+    }
+
     buildTypes {
-        release { isMinifyEnabled = false }
+        debug { if (hasKeystore) signingConfig = signingConfigs.getByName("release") }
+        release {
+            isMinifyEnabled = false
+            if (hasKeystore) signingConfig = signingConfigs.getByName("release")
+        }
     }
 
     compileOptions {
