@@ -803,12 +803,14 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     fun onJsLog(msg: String) { LogBus.log("JS", msg) }
 
     fun navigateToInput() {
-        var target = _urlInput.value.trim()
+        val target = WebUrlUtils.normalizeAddressInput(_urlInput.value)
         if (target.isEmpty()) return
         _detectedMediaUrl.value = null
-        if (!target.startsWith("http://") && !target.startsWith("https://")) {
-            target = if (target.contains(".") && !target.contains(" ")) "https://$target"
-            else "https://www.google.com/search?q=" + java.net.URLEncoder.encode(target, "UTF-8")
+        // http/https + WebView 내부 URL(about:/data:/blob:)만 직접 로드한다.
+        // intent:// · market:// · tel: · mailto: 등은 스킴 필터가 처리하므로 여기서는 막는다.
+        if (!WebUrlUtils.isHttpUrl(target) && !WebUrlUtils.isInternalUrl(target)) {
+            LogBus.log("WEB", "지원하지 않는 주소 형식: ${target.take(60)}")
+            return
         }
         _loadUrl.value = target
         _currentUrl.value = target

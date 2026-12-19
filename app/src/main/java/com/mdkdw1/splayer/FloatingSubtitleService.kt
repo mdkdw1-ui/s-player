@@ -18,6 +18,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
@@ -38,6 +39,8 @@ import kotlin.math.roundToInt
  * - 터치 잠금 모드: 영상 조작을 방해하지 않음 (알림에서 해제)
  * - 설정(글자 크기/배경/표시 모드)은 서비스 재시작 후에도 유지
  * - 1.5x 이상 배속 재생 시 다음 줄 미리보기 표시 지원
+ * - LiveBridge 스타일 문맥 이어보기: 새 문장이 확정(isFinal=true)되면 직전 확정 번역문 1줄을
+ *   흐릿한 이전 문맥 줄(↳ …)로 위에 잠시 유지해 대화·뉴스 흐름을 이어 준다 (SubtitleHistoryBuffer).
  * - 외부 브라우저/앱 배속 재생 보정 버튼(1.0x → 1.25x → 1.5x → 2.0x → 2.5x → 3.0x → 4.0x 순환, SharedPreferences 저장)
  * - 무음/광고/다음 영상 전환에도 사라지지 않고 유지되며, 소리가 없을 땐 헤더에 "소리 대기 중..." 상태만
  *   조용히 표시하고 직전 자막은 그대로 둔다. 새 소리가 들리면 즉시 새 자막으로 갱신된다.
@@ -66,6 +69,12 @@ class FloatingSubtitleService : Service() {
         /** 플로팅 로그 뷰 가시 영역에 보이는 최근 로그 줄 수 (대략 12~15줄). */
         const val LOG_VIEW_LINE_COUNT = 14
         private const val LOG_BUFFER_LINES = 80
+
+        /** 이전 문맥 줄(↳ …)을 유지하는 시간(ms). 새 자막이 오면 다시 갱신·연장된다. */
+        const val CONTEXT_HOLD_MS = 6000L
+        /** 이전 문맥 줄 기본 알파(흐릿하게). */
+        const val CONTEXT_ALPHA = 0.62f
+        const val CONTEXT_PREFIX = "↳ "
 
         @Volatile
         private var pendingStatus: String? = null
@@ -146,6 +155,24 @@ class FloatingSubtitleService : Service() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
 
+    // LiveBridge 스타일 문맥 이어보기: 최근 확정 문장 링버퍼 (중복 방지 포함)
+    private val historyBuffer = SubtitleHistoryBuffer()
+    private var lastContextText: String? = null
+
+    // 이전 문맥 줄을 잠시 유지한 뒤 부드럽게 사라지게 하는 페이드 런
+    private val contextFadeRunnable = object : Runnable {
+        override fun run() {
+            val tv = previousContextTextView ?: return
+            tv.animate().cancel()
+            tv.animate().alpha(0f).setDuration(500).withEndAction {
+                if (previousContextTextView === tv) {
+                    tv.visibility = View.GONE
+                    tv.alpha = CONTEXT_ALPHA
+                }
+            }.start()
+        }
+    }
+
     // LogBus 리스너: 어느 스레드에서 로그가 찍히든 메인 스레드에서 플로팅 로그 뷰를 즉시 갱신한다.
     private val logListener: (List<String>) -> Unit = { lines ->
         mainHandler.post { if (logVisible) updateLogView(lines) }
@@ -161,6 +188,7 @@ class FloatingSubtitleService : Service() {
     private var controlsScroll: HorizontalScrollView? = null
     private var slimToggleBtn: TextView? = null
     private var originalTextView: TextView? = null
+    private var previousContextTextView: TextView? = null
     private var translatedTextView: TextView? = null
     private var nextPreviewTextView: TextView? = null
     private var speedBadgeView: TextView? = null
@@ -353,6 +381,7 @@ class FloatingSubtitleService : Service() {
             modeBtn?.text = modeLabel()
             savePrefs()
             applyDisplayMode()
+            showContextLine(lastContextText)
         }
 
         val decBtn = makeControlButton("A-") {
@@ -449,6 +478,19 @@ class FloatingSubtitleService : Service() {
         applyStatus(pendingStatus)
 
         // === 자막 텍스트 영역 ===
+        // 이전 문맥 줄(↳ 직전 확정 번역문): 흐릿하고 작게, 한 줄만 위에 표시 후 잠시 뒤 페이드아웃
+        previousContextTextView = TextView(this).apply {
+            text = ""
+            setTextColor(UiStyle.floatingContextColor())
+            gravity = Gravity.CENTER
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(0, 0, 0, dp(1))
+            setShadowLayer(4f, 0f, 1f, Color.BLACK)
+            alpha = CONTEXT_ALPHA
+            visibility = View.GONE
+        }
+
         // 원문: 한 톤 낮춘 보조 색상 + 옅은 그림자, 번역문: 순백 굵게 + 강한 그림자로 계층 구분
         originalTextView = TextView(this).apply {
             text = ""
@@ -481,6 +523,7 @@ class FloatingSubtitleService : Service() {
         applyFontSizes()
 
         container.addView(header)
+        container.addView(previousContextTextView)
         container.addView(originalTextView)
         container.addView(translatedTextView)
         container.addView(nextPreviewTextView)
@@ -696,6 +739,7 @@ class FloatingSubtitleService : Service() {
 
     private fun applyFontSizes() {
         originalTextView?.textSize = (fontSizeSp * 0.74f).coerceAtLeast(11f)
+        previousContextTextView?.textSize = (fontSizeSp * 0.62f).coerceAtLeast(10f)
         translatedTextView?.textSize = fontSizeSp
         nextPreviewTextView?.textSize = (fontSizeSp * 0.62f).coerceAtLeast(10f)
     }
@@ -769,6 +813,33 @@ class FloatingSubtitleService : Service() {
         }
     }
 
+    /**
+     * LiveBridge 스타일 문맥 이어보기.
+     * 새 문장이 확정(isFinal=true)되면 히스토리 링버퍼에 쌓고, 직전 확정 번역문 1줄을
+     * 흐릿한 이전 문맥 줄(↳ …)로 위에 잠시 보여 준다. 중간 인식(isFinal=false) 중에는
+     * 히스토리를 바꾸지 않고 직전 확정 문장을 문맥 줄로 유지한다.
+     */
+    private fun updateContextLine(translated: String, isFinal: Boolean) {
+        lastContextText = historyBuffer.contextFor(translated, isFinal)
+        showContextLine(lastContextText)
+    }
+
+    /** 이전 문맥 줄 표시·갱신 및 자동 페이드 타이머 재설정. */
+    private fun showContextLine(context: String?) {
+        val tv = previousContextTextView ?: return
+        mainHandler.removeCallbacks(contextFadeRunnable)
+        tv.animate().cancel()
+        if (context.isNullOrBlank() || displayMode == DisplayMode.ORIGINAL_ONLY) {
+            tv.visibility = View.GONE
+            tv.alpha = CONTEXT_ALPHA
+            return
+        }
+        tv.text = CONTEXT_PREFIX + context
+        tv.alpha = CONTEXT_ALPHA
+        tv.visibility = View.VISIBLE
+        mainHandler.postDelayed(contextFadeRunnable, CONTEXT_HOLD_MS)
+    }
+
     private fun postUpdate(cue: PendingCue) {
         mainHandler.post {
             try {
@@ -796,6 +867,7 @@ class FloatingSubtitleService : Service() {
                 }
 
                 applyDisplayMode()
+                updateContextLine(trans, cue.isFinal)
             } catch (e: Exception) {
                 LogBus.log(TAG, "자막 갱신 예외(무시): ${e.message}")
             }
@@ -809,6 +881,8 @@ class FloatingSubtitleService : Service() {
         pendingCue = null
         waitingView = null
         statusBadgeView = null
+        previousContextTextView = null
+        mainHandler.removeCallbacks(contextFadeRunnable)
         logToggleBtn = null
         logPanel = null
         logScroll = null

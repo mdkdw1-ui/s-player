@@ -1,18 +1,29 @@
 package com.mdkdw1.splayer
 
 import android.annotation.SuppressLint
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
+import android.content.pm.ActivityInfo
 import android.graphics.Bitmap
 import android.os.Build
+import android.os.Message
+import android.view.View
+import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
+import android.webkit.PermissionRequest
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.FrameLayout
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -24,7 +35,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import kotlinx.coroutines.delay
 import org.json.JSONArray
 
@@ -73,11 +90,80 @@ fun WebViewBox(
     onWebViewReady: (WebView) -> Unit,
     /** 페이지가 요청/로딩한 미디어 스트림 URL(.m3u8 / .mp4 등)이 감지될 때 호출. */
     onMediaUrl: (String) -> Unit = {},
+    /** 뒤로가기/앞으로가기 가능 여부가 바뀔 때 호출 (웹 탐색 바 버튼 상태용). */
+    onNavStateChanged: (canGoBack: Boolean, canGoForward: Boolean) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier
 ) {
+    val ctx = LocalContext.current
+    val activity = remember(ctx) { ctx.findActivity() }
+
     var progress by remember { mutableIntStateOf(0) }
     var webView by remember { mutableStateOf<WebView?>(null) }
     var pageGeneration by remember { mutableIntStateOf(0) }
+    var webCanGoBack by remember { mutableStateOf(false) }
+
+    // ===== 전체화면 커스텀 뷰 (CNN·YouTube·웹 영상 전체화면 재생) =====
+    var isFullscreen by remember { mutableStateOf(false) }
+    var fullscreenView by remember { mutableStateOf<View?>(null) }
+    var customViewCallback by remember { mutableStateOf<WebChromeClient.CustomViewCallback?>(null) }
+    var savedOrientation by remember { mutableStateOf<Int?>(null) }
+    var fullscreenApplied by remember { mutableStateOf(false) }
+
+    val teardownFullscreen: () -> Unit = {
+        val v = fullscreenView
+        try {(v?.parent as? ViewGroup)?.removeView(v)} catch (_: Throwable) {}
+        fullscreenView = null
+        customViewCallback = null
+        isFullscreen = false
+    }
+
+    // 전체화면 진입/종료 시 시스템 바 숨김·복원 + 화면 회전 + 뒤로가기 대응
+    LaunchedEffect(isFullscreen) {
+        if (isFullscreen && !fullscreenApplied) {
+            fullscreenApplied = true
+            if (activity != null) {
+                savedOrientation = activity.requestedOrientation
+                try {
+                    activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                } catch (_: Throwable) {}
+                try {
+                    val controller = WindowCompat.getInsetsController(activity.window, activity.window.decorView)
+                    controller.systemBarsBehavior =
+                        WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                    controller.hide(WindowInsetsCompat.Type.systemBars())
+                } catch (_: Throwable) {}
+            }
+            onLog("전체화면 재생 시작")
+        } else if (!isFullscreen && fullscreenApplied) {
+            fullscreenApplied = false
+            if (activity != null) {
+                savedOrientation?.let { o ->
+                    try { activity.requestedOrientation = o } catch (_: Throwable) {}
+                }
+                try {
+                    WindowCompat.getInsetsController(activity.window, activity.window.decorView)
+                        .show(WindowInsetsCompat.Type.systemBars())
+                } catch (_: Throwable) {}
+            }
+            savedOrientation = null
+            fullscreenView?.let { v ->
+                try {(v.parent as? ViewGroup)?.removeView(v)} catch (_: Throwable) {}
+            }
+            fullscreenView = null
+            onLog("전체화면 종료")
+        }
+    }
+
+    // 전체화면 중 뒤로가기 → 전체화면 종료, 그 외엔 웹 히스토리 뒤로가기
+    BackHandler(enabled = isFullscreen || webCanGoBack) {
+        if (isFullscreen) {
+            val cb = customViewCallback
+            try { cb?.onCustomViewHidden() } catch (_: Throwable) {}
+            teardownFullscreen()
+        } else {
+            webView?.let { wv -> if (wv.canGoBack()) wv.goBack() }
+        }
+    }
 
     LaunchedEffect(loadUrl) {
         webView?.let { wv -> if (wv.url != loadUrl) wv.loadUrl(loadUrl) }
@@ -87,14 +173,10 @@ fun WebViewBox(
         webView?.applyPlaybackSpeed(speed)
     }
 
-    // UA 모드 변경 시 WebView 재생성 (reload)
+    // 모바일 ↔ 데스크톱 UA 전환 (초기화 때 factory 에서 이미 desktopUA 에 맞는 UA 를 넣으므로 첫 로딩 때는 reload 안 함)
     LaunchedEffect(desktopUA, webView) {
         val wv = webView ?: return@LaunchedEffect
-        val ua = if (desktopUA) {
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-        } else {
-            "Mozilla/5.0 (Linux; Android 13; SM-S908B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
-        }
+        val ua = WebUrlUtils.userAgent(desktopUA)
         if (wv.settings.userAgentString != ua) {
             wv.settings.userAgentString = ua
             onLog("UA 변경: ${if (desktopUA) "데스크톱" else "모바일"}")
@@ -125,6 +207,15 @@ fun WebViewBox(
     // 컴포지션이 해제될 때 WebView 를 명시적으로 파괴해 메모리 누수를 막는다.
     DisposableEffect(Unit) {
         onDispose {
+            if (isFullscreen) {
+                try {
+                    activity?.let { act ->
+                        WindowCompat.getInsetsController(act.window, act.window.decorView)
+                            .show(WindowInsetsCompat.Type.systemBars())
+                        savedOrientation?.let { act.requestedOrientation = it }
+                    }
+                } catch (_: Throwable) {}
+            }
             webView?.let { wv ->
                 try { wv.stopLoading() } catch (_: Exception) {}
                 try { wv.removeJavascriptInterface("AndroidBridge") } catch (_: Exception) {}
@@ -137,10 +228,12 @@ fun WebViewBox(
     Box(modifier = modifier) {
         AndroidView(
             modifier = Modifier.fillMaxSize(),
-            factory = { ctx ->
-                val wv = WebView(ctx)
+            factory = { context ->
+                val wv = WebView(context).apply {
+                    setBackgroundColor(android.graphics.Color.BLACK)
+                }
 
-                // 쿠키 매니저 설정
+                // 쿠키 매니저 설정 (로그인 세션·서드파티 쿠키 유지)
                 CookieManager.getInstance().apply {
                     setAcceptCookie(true)
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
@@ -153,6 +246,7 @@ fun WebViewBox(
                     domStorageEnabled = true
                     databaseEnabled = true
                     mediaPlaybackRequiresUserGesture = false
+                    mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
                     cacheMode = WebSettings.LOAD_DEFAULT
                     loadWithOverviewMode = true
                     useWideViewPort = true
@@ -163,20 +257,18 @@ fun WebViewBox(
                     blockNetworkImage = false
                     textZoom = 100
                     javaScriptCanOpenWindowsAutomatically = true
-                    setSupportMultipleWindows(false)
+                    // target="_blank" / popup 도 onCreateWindow 로 받아 현재 WebView 에서 연다
+                    setSupportMultipleWindows(true)
 
-                    // 모바일 Chrome UA
-                    userAgentString =
-                        "Mozilla/5.0 (Linux; Android 13; SM-S908B) " +
-                        "AppleWebKit/537.36 (KHTML, like Gecko) " +
-                        "Chrome/120.0.0.0 Mobile Safari/537.36"
+                    // 모바일/데스크톱 Chrome UA (WebPrefs 데스크톱 모드 상태에 맞춰 초기화)
+                    userAgentString = WebUrlUtils.userAgent(desktopUA)
                 }
 
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     wv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
                 }
 
-                wv.setLayerType(android.view.View.LAYER_TYPE_HARDWARE, null)
+                wv.setLayerType(View.LAYER_TYPE_HARDWARE, null)
 
                 wv.webChromeClient = object : WebChromeClient() {
                     override fun onProgressChanged(view: WebView?, newProgress: Int) {
@@ -190,14 +282,113 @@ fun WebViewBox(
                         if (msg.contains("[SPlayer]")) onLog("console: $msg")
                         return true
                     }
+
+                    // CNN·YouTube 등 웹 영상 전체화면 재생
+                    override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
+                        if (view == null) {
+                            try { callback?.onCustomViewHidden() } catch (_: Throwable) {}
+                            return
+                        }
+                        if (isFullscreen) teardownFullscreen()
+                        try {(view.parent as? ViewGroup)?.removeView(view)} catch (_: Throwable) {}
+                        fullscreenView = view
+                        customViewCallback = callback
+                        isFullscreen = true
+                    }
+
+                    override fun onHideCustomView() {
+                        teardownFullscreen()
+                    }
+
+                    // target="_blank" / window.open 새 창 → 현재 WebView 에서 이어서 열기
+                    override fun onCreateWindow(
+                        view: WebView?,
+                        isDialog: Boolean,
+                        isUserGesture: Boolean,
+                        resultMsg: Message?
+                    ): Boolean {
+                        val parent = view ?: return false
+                        try {
+                            val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
+                            // 임시 WebView 로 새 창의 목표 URL 을 받아 현재 WebView 에서 연다.
+                            // (같은 WebView 를 transport 에 넣는 방식은 기기/버전에 따라 동작이 갈릴 수 있어
+                            //  임시 WebView 의 onPageStarted/shouldOverrideUrlLoading 에서 URL 을 가로채 전달한다.)
+                            val popup = WebView(parent.context)
+                            popup.settings.javaScriptEnabled = true
+                            popup.webViewClient = object : WebViewClient() {
+                                private var forwarded = false
+
+                                fun forward(u: String?) {
+                                    if (forwarded || u.isNullOrBlank()) return
+                                    if (u.startsWith("about:") || u.startsWith("data:") || u.startsWith("blob:")) return
+                                    val resolved = WebUrlUtils.resolveNavigationUrl(u) ?: return
+                                    forwarded = true
+                                    onLog("새 창 링크 → 현재 WebView에서 열기: ${resolved.take(90)}")
+                                    parent.post {
+                                        try { parent.loadUrl(resolved) } catch (_: Throwable) {}
+                                        try { (popup.parent as? ViewGroup)?.removeView(popup) } catch (_: Throwable) {}
+                                        try { popup.destroy() } catch (_: Throwable) {}
+                                    }
+                                }
+
+                                override fun shouldOverrideUrlLoading(
+                                    v: WebView?, request: WebResourceRequest?
+                                ): Boolean {
+                                    forward(request?.url?.toString())
+                                    return true
+                                }
+
+                                override fun onPageStarted(v: WebView?, url: String?, favicon: Bitmap?) {
+                                    super.onPageStarted(v, url, favicon)
+                                    forward(url)
+                                }
+                            }
+                            transport.webView = popup
+                            resultMsg.sendToTarget()
+                            // 임시 WebView 를 창에 붙여 로딩이 진행되도록 한다 (1x1 크기, 전달 직후 파괴)
+                            try {
+                                val decor = activity?.window?.decorView as? ViewGroup
+                                decor?.addView(popup, ViewGroup.LayoutParams(1, 1))
+                            } catch (_: Throwable) {}
+                            // 전달이 안 되는 페이지를 위해 5초 뒤 정리
+                            parent.postDelayed({
+                                try {
+                                    (popup.parent as? ViewGroup)?.removeView(popup)
+                                    popup.destroy()
+                                } catch (_: Throwable) {}
+                            }, 5000)
+                            return true
+                        } catch (e: Throwable) {
+                            onLog("onCreateWindow 실패: ${e.message}")
+                            return false
+                        }
+                    }
+
+                    // 웹 페이지의 카메라·마이크 등 민감 권한 요청은 자동 승인하지 않고 거부한다
+                    override fun onPermissionRequest(request: PermissionRequest?) {
+                        try {
+                            val resources = request?.resources?.joinToString(",") ?: ""
+                            onLog("웹 권한 요청 거부: $resources")
+                            request?.deny()
+                        } catch (_: Throwable) {}
+                    }
                 }
 
                 wv.webViewClient = object : WebViewClient() {
+                    private fun reportNav(v: WebView?) {
+                        if (v == null) return
+                        val canBack = v.canGoBack()
+                        val canForward = v.canGoForward()
+                        webCanGoBack = canBack
+                        onNavStateChanged(canBack, canForward)
+                    }
+
                     override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                         super.onPageStarted(view, url, favicon)
                         url?.let { onUrlChanged(it) }
                         onLog("page started: $url")
                         pageGeneration++
+                        reportNav(view)
 
                         // ★ 광고 스크립트 사전 차단 (missav 등)
                         if (url?.contains("missav") == true) {
@@ -210,6 +401,7 @@ fun WebViewBox(
                         url?.let { onUrlChanged(it) }
                         onLog("page finished: $url")
                         view?.injectAudioCaptureScript()
+                        reportNav(view)
                     }
 
                     // ★ 미디어 스트림 URL 감지 (.m3u8 / .mp4 등) — 요청 단계에서 포착
@@ -232,6 +424,7 @@ fun WebViewBox(
                             onUrlChanged(it)
                             onLog("history: $it")
                         }
+                        reportNav(view)
                     }
 
                     override fun onReceivedError(
@@ -252,8 +445,20 @@ fun WebViewBox(
                             return true  // 로드 차단
                         }
 
-                        onUrlChanged(target)
-                        view?.loadUrl(target)
+                        // ===== 스킴 안전 처리: http/https 외 스킴은 ERR_UNKNOWN_URL_SCHEME 방지 =====
+                        val resolved = WebUrlUtils.resolveNavigationUrl(target)
+                        if (resolved == null) {
+                            onLog("🚫 스킴 차단: ${target.take(80)}")
+                            return true
+                        }
+                        if (resolved == target) {
+                            // http/https · about/data/blob → WebView 기본 로딩에 맡긴다
+                            return false
+                        }
+                        // intent:// → browser_fallback_url(http/https)로 이동
+                        onLog("↪ intent fallback 이동: ${resolved.take(90)}")
+                        onUrlChanged(resolved)
+                        view?.loadUrl(resolved)
                         return true
                     }
                 }
@@ -270,13 +475,56 @@ fun WebViewBox(
             }
         )
 
+        // 전체화면 커스텀 뷰 호스트 (전체화면일 때만 컴포지션 → 평소 WebView 터치 방해 없음)
+        if (isFullscreen) {
+            AndroidView(
+                modifier = Modifier.fillMaxSize(),
+                factory = { c ->
+                    FrameLayout(c).apply {
+                        setBackgroundColor(android.graphics.Color.BLACK)
+                    }
+                },
+                update = { container ->
+                    val v = fullscreenView
+                    if (v != null && v.parent !== container) {
+                        try {
+                            (v.parent as? ViewGroup)?.removeView(v)
+                            container.removeAllViews()
+                            container.addView(
+                                v,
+                                FrameLayout.LayoutParams(
+                                    FrameLayout.LayoutParams.MATCH_PARENT,
+                                    FrameLayout.LayoutParams.MATCH_PARENT
+                                )
+                            )
+                        } catch (_: Throwable) {}
+                    }
+                }
+            )
+        }
+
+        // 상단 얇은 로딩 프로그레스 바
         if (progress in 1..99) {
             LinearProgressIndicator(
                 progress = { progress / 100f },
-                modifier = Modifier.fillMaxWidth().align(Alignment.TopCenter)
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(3.dp)
+                    .align(Alignment.TopCenter),
+                color = SPalette.Sky,
+                trackColor = Color(0x3320A6D6)
             )
         }
     }
+}
+
+private fun Context.findActivity(): Activity? {
+    var c: Context? = this
+    while (c is ContextWrapper) {
+        if (c is Activity) return c
+        c = c.baseContext
+    }
+    return null
 }
 
 

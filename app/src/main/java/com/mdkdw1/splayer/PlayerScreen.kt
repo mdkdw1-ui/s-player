@@ -95,6 +95,8 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
     val detectedMediaUrl by vm.detectedMediaUrl.collectAsState()
 
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    var webCanGoBack by remember { mutableStateOf(false) }
+    var webCanGoForward by remember { mutableStateOf(false) }
     var langMenuOpen by remember { mutableStateOf(false) }
     var whisperMenuOpen by remember { mutableStateOf(false) }
     var logPanelOpen by remember { mutableStateOf(false) }
@@ -769,6 +771,99 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                 keyboardActions = KeyboardActions(onGo = { vm.navigateToInput() }),
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)
             )
+
+            // ===== 웹 탐색 바: 뒤로 / 앞으로 / 새로고침 / 데스크톱 모드 / URL 복사 =====
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 2.dp)
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                GlassSelectChip(
+                    selected = webCanGoBack,
+                    onClick = { webViewRef?.let { wv -> if (wv.canGoBack()) wv.goBack() } },
+                    label = "◀ 뒤로",
+                    fontSize = 11,
+                    height = 30.dp
+                )
+                GlassSelectChip(
+                    selected = webCanGoForward,
+                    onClick = { webViewRef?.let { wv -> if (wv.canGoForward()) wv.goForward() } },
+                    label = "앞으로 ▶",
+                    fontSize = 11,
+                    height = 30.dp
+                )
+                GlassSelectChip(
+                    selected = false,
+                    onClick = { webViewRef?.reload() },
+                    label = "↻ 새로고침",
+                    fontSize = 11,
+                    height = 30.dp
+                )
+                GlassSelectChip(
+                    selected = desktopUA,
+                    onClick = { vm.toggleDesktopUA() },
+                    label = if (desktopUA) "🖥 데스크톱 ON" else "📱 모바일",
+                    fontSize = 11,
+                    height = 30.dp
+                )
+                GlassSelectChip(
+                    selected = false,
+                    onClick = {
+                        try {
+                            val clipboard = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            clipboard.setPrimaryClip(ClipData.newPlainText("S-Player URL", urlInput))
+                            showToast("URL 복사됨")
+                        } catch (e: Exception) {
+                            LogBus.log("UI", "URL 복사 실패: ${e.message}")
+                        }
+                    },
+                    label = "📋 URL 복사",
+                    fontSize = 11,
+                    height = 30.dp
+                )
+                // 🎙️ 앱 내 웹에서 원탭 실시간 자막 (기존 권한 게이트 beginExternalLive 경유)
+                GlassSelectChip(
+                    selected = externalLiveOn,
+                    onClick = { if (externalLiveOn) vm.stopCapture() else beginExternalLive() },
+                    label = if (externalLiveOn) "● 이 화면 자막 LIVE" else "🎙️ 이 화면 자막",
+                    fontSize = 11,
+                    height = 30.dp
+                )
+            }
+
+            // ===== 자주 가는 사이트 원탭 바로가기 칩 =====
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 2.dp)
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("바로가기", fontSize = 10.sp, color = SPalette.TextTertiary)
+                WebUrlUtils.SHORTCUTS.forEach { shortcut ->
+                    GlassSelectChip(
+                        selected = false,
+                        onClick = {
+                            vm.onUrlInputChange(shortcut.url)
+                            vm.navigateToInput()
+                        },
+                        label = shortcut.label,
+                        fontSize = 10,
+                        height = 28.dp
+                    )
+                }
+                if (externalLiveOn) {
+                    Text(
+                        "● 이 화면 자막 실행 중 · 플로팅 자막창이 위에 떠 있습니다",
+                        fontSize = 10.sp,
+                        color = SPalette.LiveGreen
+                    )
+                }
+            }
         }
 
         // 배속 슬라이더
@@ -1050,6 +1145,10 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                         onLog = { vm.onJsLog(it) },
                         onWebViewReady = { webViewRef = it },
                         onMediaUrl = { vm.onMediaUrlDetected(it) },
+                        onNavStateChanged = { canBack, canForward ->
+                            webCanGoBack = canBack
+                            webCanGoForward = canForward
+                        },
                         modifier = Modifier.fillMaxSize()
                     )
                 }

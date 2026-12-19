@@ -178,4 +178,7 @@ object UiStyle {
     fun floatingOriginalColor(): Int = 0xFFC4D6F5.toInt()
 
     fun floatingPreviewColor(): Int = 0xFFA8B6D4.toInt()
+
+    /** LiveBridge 스타일 이전 문맥 줄(↳ 직전 확정 번역문) 색: 한 톤 더 흐릿한 인디고 그레이. */
+    fun floatingContextColor(): Int = 0xFFB8C7EA.toInt()
 }
