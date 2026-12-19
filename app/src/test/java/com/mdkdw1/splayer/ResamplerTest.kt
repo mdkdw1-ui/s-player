@@ -78,4 +78,57 @@ class ResamplerTest {
     fun emptyInput_returnsEmpty() {
         assertEquals(0, Resampler(48000, 16000).process(FloatArray(0)).size)
     }
+
+    @Test
+    fun processInto_reusesOutBufferAndMatchesProcess() {
+        val src = sine(4800)
+        val expected = Resampler(48000, 16000).process(src)
+        val r = Resampler(48000, 16000)
+        val out = FloatArray(r.estimateOutputSize(src.size))
+        val n = r.processInto(src, src.size, out)
+        assertEquals(expected.size, n)
+        for (i in 0 until n) {
+            assertTrue("idx $i", abs(expected[i] - out[i]) < 1e-6f)
+        }
+        // 같은 out 버퍼를 두 번째 호출에도 재사용한다 (새 배열 할당 없음)
+        r.reset()
+        val n2 = r.processInto(src, src.size, out)
+        assertEquals(expected.size, n2)
+        assertTrue(abs(expected[100] - out[100]) < 1e-6f)
+    }
+
+    @Test
+    fun processInto_respectsLengthParameter() {
+        val src = FloatArray(300) { 0.5f }
+        val r = Resampler(16000, 48000)
+        val out = FloatArray(r.estimateOutputSize(100))
+        val n = r.processInto(src, 100, out)
+        // 마지막 보간 샘플은 다음 청크로 미뤄지므로 298~300 사이
+        assertTrue("n=$n", n in 296..300)
+        for (i in 0 until n) {
+            assertTrue("idx $i val=${out[i]}", abs(out[i] - 0.5f) < 1e-4f)
+        }
+    }
+
+    @Test
+    fun processInto_identityRateCopiesInput() {
+        val r = Resampler(16000, 16000)
+        val src = floatArrayOf(0.1f, -0.2f, 0.3f)
+        val out = FloatArray(3)
+        val n = r.processInto(src, 3, out)
+        assertEquals(3, n)
+        assertEquals(0.1f, out[0], 0f)
+        assertEquals(-0.2f, out[1], 0f)
+        assertEquals(0.3f, out[2], 0f)
+    }
+
+    @Test
+    fun estimateOutputSize_isEnoughForWholeSecond() {
+        val r = Resampler(48000, 16000)
+        val src = sine(48000)
+        val out = FloatArray(r.estimateOutputSize(src.size))
+        val written = r.processInto(src, src.size, out)
+        assertEquals(16000, written)
+        assertTrue(out.size >= written)
+    }
 }

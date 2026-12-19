@@ -272,4 +272,39 @@ class WebLayoutPolicyTest {
         // 4.0x 로 클램프 → 순환해서 0.5x
         assertEquals(0.5f, WebLayoutPolicy.cycleSpeedPreset(99f), 0.0001f)
     }
+
+    // ===== v0.8.9: ExoPlayer PCM 실시간 자막 상태 배지 =====
+
+    @Test
+    fun liveCaptionBadgeText_mapsStages() {
+        assertEquals("🎧 듣는 중...", WebLayoutPolicy.liveCaptionBadgeText("listening"))
+        assertEquals("📝 인식 중...", WebLayoutPolicy.liveCaptionBadgeText("transcribing"))
+        assertEquals("🌐 번역 중...", WebLayoutPolicy.liveCaptionBadgeText("translating"))
+        assertEquals("⚠ 음성 인식 실패 · 계속", WebLayoutPolicy.liveCaptionBadgeText("error", "음성 인식 실패 · 계속"))
+        assertEquals("⚠ 자막 오류", WebLayoutPolicy.liveCaptionBadgeText("error", ""))
+        assertEquals(null, WebLayoutPolicy.liveCaptionBadgeText("idle"))
+        assertEquals(null, WebLayoutPolicy.liveCaptionBadgeText(""))
+    }
+
+    @Test
+    fun liveCaptionBadgeText_truncatesLongErrorMessages() {
+        val longMsg = "123456789012345678901234567890"
+        val label = WebLayoutPolicy.liveCaptionBadgeText("error", longMsg)!!
+        assertEquals("⚠ " + longMsg.take(24), label)
+        assertEquals(26, label.length)
+    }
+
+    @Test
+    fun isLiveCaptionError_onlyForErrorStage() {
+        assertTrue(WebLayoutPolicy.isLiveCaptionError("error"))
+        assertFalse(WebLayoutPolicy.isLiveCaptionError("listening"))
+        assertFalse(WebLayoutPolicy.isLiveCaptionError("translating"))
+        assertFalse(WebLayoutPolicy.isLiveCaptionError(""))
+    }
+
+    @Test
+    fun localLiveStatusChipLabel_sameAsBadgeText() {
+        assertEquals("🎧 듣는 중...", WebLayoutPolicy.localLiveStatusChipLabel("listening"))
+        assertEquals(null, WebLayoutPolicy.localLiveStatusChipLabel("idle"))
+    }
 }

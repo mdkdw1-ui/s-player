@@ -1,0 +1,308 @@
+package com.mdkdw1.splayer
+
+import com.mdkdw1.splayer.audio.PcmSubtitlePolicy
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.util.Collections
+import kotlin.math.PI
+import kotlin.math.sin
+
+/**
+ * v0.8.9 ExoPlayer PCM 실시간 자막 엔진의 안정성 테스트.
+ * - 429/네트워크 오류 재시도·백오프
+ * - 재시도 모두 실패해도 다음 청크로 계속
+ * - 재시도 불가(400/401) 즉시 중단
+ * - 로컬 Whisper 폴백
+ * - 0.3초 오버랩 중복 제거
+ * - 비활성화(일시정지/해제) 시 늦게 온 결과 폐기
+ * - 환각 필터
+ */
+class ExoPcmSubtitleEngineTest {
+
+    private val rate = PcmSubtitlePolicy.SAMPLE_RATE
+
+    private data class Cue(val original: String, val translated: String, val isFinal: Boolean)
+    private data class Status(val stage: String, val message: String)
+
+    private fun speech(ms: Int, freq: Double = 1000.0, amp: Double = 0.2): FloatArray {
+        val n = PcmSubtitlePolicy.msToSamples(ms.toLong(), rate)
+        return FloatArray(n) { i -> (sin(2.0 * PI * freq * i / rate) * amp).toFloat() }
+    }
+
+    private fun silence(ms: Int): FloatArray = FloatArray(PcmSubtitlePolicy.msToSamples(ms.toLong(), rate))
+
+    /** 2.3초 말 + 0.32초 묵음 → 청커가 정확히 하나의 청크를 만든다. */
+    private fun chunkAudio(): FloatArray {
+        val a = speech(2300)
+        val b = silence(320)
+        val out = FloatArray(a.size + b.size)
+        System.arraycopy(a, 0, out, 0, a.size)
+        System.arraycopy(b, 0, out, a.size, b.size)
+        return out
+    }
+
+    private fun awaitUntil(timeoutMs: Long = 4000, cond: () -> Boolean): Boolean {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            if (cond()) return true
+            Thread.sleep(10)
+        }
+        return cond()
+    }
+
+    private class Harness(
+        val responses: ArrayDeque<PcmSttResult> = ArrayDeque(),
+        val srcLang: String = "en",
+        val localFallback: (suspend (ByteArray, String) -> String?)? = null,
+        val customTranscribe: (suspend (ByteArray, String, String) -> PcmSttResult)? = null
+    ) {
+        val calls: MutableList<String> = Collections.synchronizedList(mutableListOf())
+        val delays: MutableList<Long> = Collections.synchronizedList(mutableListOf())
+        val statuses: MutableList<Status> = Collections.synchronizedList(mutableListOf())
+        val cues: MutableList<Cue> = Collections.synchronizedList(mutableListOf())
+        val segments: MutableList<SubtitlePipeline.Segment> = Collections.synchronizedList(mutableListOf())
+
+        val engine = ExoPcmSubtitleEngine(
+            sourceLangCode = { srcLang },
+            targetLangCode = { "ko" },
+            onStatus = { s, m -> statuses.add(Status(s, m)) },
+            onResult = { o, t, f -> cues.add(Cue(o, t, f)) },
+            onSegment = { segments.add(it) },
+            onLanguageDetected = {},
+            localFallback = localFallback,
+            positionProvider = { 12345L },
+            apiKeyProvider = { "test-key" },
+            groqTranscribe = { bytes, lang, key ->
+                calls.add(lang)
+                val custom = customTranscribe
+                if (custom != null) {
+                    custom(bytes, lang, key)
+                } else {
+                    synchronized(responses) {
+                        if (responses.isEmpty()) PcmSttResult.NetworkError("empty-fake") else responses.removeFirst()
+                    }
+                }
+            },
+            translateFn = { text, _, _ -> "번역:$text" },
+            delayFn = { delays.add(it) }
+        )
+    }
+
+    @Test
+    fun retryable429_thenSuccess_deliversTranslatedCue_withBackoff() {
+        val h = Harness(
+            responses = ArrayDeque(
+                listOf(
+                    PcmSttResult.Retryable(429, null, "rate limited"),
+                    PcmSttResult.Success("Hello world", "en")
+                )
+            )
+        )
+        h.engine.setActive(true)
+        h.engine.pushSamples(chunkAudio())
+        assertTrue(awaitUntil { h.cues.any { it.isFinal } && h.statuses.lastOrNull()?.stage == "listening" })
+
+        val finalCue = h.cues.first { it.isFinal }
+        assertEquals("Hello world", finalCue.original)
+        assertEquals("번역:Hello world", finalCue.translated)
+        // 원문은 먼저(final=false) 표시된다
+        assertTrue(h.cues.any { !it.isFinal && it.original == "Hello world" && it.translated == "" })
+        assertEquals(listOf(1000L), h.delays)
+        assertEquals(2, h.calls.size)
+        assertTrue(h.statuses.any { it.stage == "transcribing" })
+        assertTrue(h.statuses.any { it.stage == "translating" })
+        assertEquals(1, h.segments.size)
+        assertEquals(12345L, h.segments[0].startMs)
+        assertTrue(h.segments[0].endMs > 12345L)
+        h.engine.close()
+    }
+
+    @Test
+    fun retryable429_honorsRetryAfterSeconds() {
+        val h = Harness(
+            responses = ArrayDeque(
+                listOf(
+                    PcmSttResult.Retryable(429, 7L, "slow down"),
+                    PcmSttResult.Success("Hello again", "en")
+                )
+            )
+        )
+        h.engine.setActive(true)
+        h.engine.pushSamples(chunkAudio())
+        assertTrue(awaitUntil { h.cues.any { it.isFinal } })
+        assertEquals(listOf(7000L), h.delays)
+        h.engine.close()
+    }
+
+    @Test
+    fun networkErrors_exhaustRetries_thenLoopContinuesToNextChunk() {
+        val h = Harness(
+            responses = ArrayDeque(
+                listOf(
+                    PcmSttResult.NetworkError("timeout"),
+                    PcmSttResult.NetworkError("timeout"),
+                    PcmSttResult.NetworkError("timeout"),
+                    PcmSttResult.Success("Second chunk", "en")
+                )
+            )
+        )
+        h.engine.setActive(true)
+        h.engine.pushSamples(chunkAudio())
+        // 첫 청크 3회 시도 모두 실패 → error 상태를 남기고 루프는 살아 있다
+        assertTrue(awaitUntil { h.statuses.any { it.stage == "error" } })
+        assertTrue(h.cues.none { it.isFinal })
+        assertEquals(3, h.calls.size)
+        assertEquals(listOf(1000L, 2000L), h.delays)
+
+        // 다음 청크는 정상 처리되어 자막이 나온다
+        h.engine.pushSamples(chunkAudio())
+        assertTrue(awaitUntil { h.cues.any { it.isFinal && it.original == "Second chunk" } })
+        assertEquals(4, h.calls.size)
+        assertTrue(h.engine.isActive)
+        h.engine.close()
+    }
+
+    @Test
+    fun fatal400_doesNotRetry_andContinuesToNextChunk() {
+        val h = Harness(
+            responses = ArrayDeque(
+                listOf(
+                    PcmSttResult.Fatal(400, "bad request"),
+                    PcmSttResult.Success("After fatal", "en")
+                )
+            )
+        )
+        h.engine.setActive(true)
+        h.engine.pushSamples(chunkAudio())
+        assertTrue(awaitUntil { h.statuses.any { it.stage == "error" } })
+        assertEquals(1, h.calls.size)           // 재시도하지 않음
+
+        h.engine.pushSamples(chunkAudio())
+        assertTrue(awaitUntil { h.cues.any { it.isFinal && it.original == "After fatal" } })
+        assertEquals(2, h.calls.size)
+        assertTrue(h.delays.isEmpty())
+        h.engine.close()
+    }
+
+    @Test
+    fun localFallback_usedWhenGroqFails() {
+        val h = Harness(
+            responses = ArrayDeque(listOf(PcmSttResult.Fatal(401, "unauthorized"))),
+            srcLang = "ko",
+            localFallback = { _, _ -> "로컬 인식 결과" }
+        )
+        h.engine.setActive(true)
+        h.engine.pushSamples(chunkAudio())
+        assertTrue(awaitUntil { h.cues.any { it.isFinal } })
+        val cue = h.cues.first { it.isFinal }
+        assertEquals("로컬 인식 결과", cue.original)
+        assertEquals("로컬 인식 결과", cue.translated) // ko→ko 는 번역 생략
+        assertTrue(h.statuses.any { it.message.contains("로컬 Whisper") })
+        h.engine.close()
+    }
+
+    @Test
+    fun overlapDuplicateText_removedBetweenConsecutiveChunks() {
+        val h = Harness(
+            responses = ArrayDeque(
+                listOf(
+                    PcmSttResult.Success("hello world", "en"),
+                    PcmSttResult.Success("world again", "en")
+                )
+            )
+        )
+        h.engine.setActive(true)
+        h.engine.pushSamples(chunkAudio())
+        assertTrue(awaitUntil { h.cues.any { it.isFinal && it.original == "hello world" } })
+        h.engine.pushSamples(chunkAudio())
+        assertTrue(awaitUntil { h.cues.count { it.isFinal } == 2 })
+        val second = h.cues.filter { it.isFinal }[1]
+        assertEquals("again", second.original)
+        assertEquals("번역:again", second.translated)
+        h.engine.close()
+    }
+
+    @Test
+    fun fullyDuplicatedChunk_doesNotEmitAnotherCue() {
+        val h = Harness(
+            responses = ArrayDeque(
+                listOf(
+                    PcmSttResult.Success("same text here", "en"),
+                    PcmSttResult.Success("same text here", "en")
+                )
+            )
+        )
+        h.engine.setActive(true)
+        h.engine.pushSamples(chunkAudio())
+        assertTrue(awaitUntil { h.cues.any { it.isFinal } })
+        h.engine.pushSamples(chunkAudio())
+        assertTrue(awaitUntil { h.calls.size == 2 })
+        Thread.sleep(250)
+        assertEquals(1, h.cues.count { it.isFinal })
+        assertEquals(1, h.segments.size)
+        h.engine.close()
+    }
+
+    @Test
+    fun hallucination_isFilteredOut() {
+        val h = Harness(
+            responses = ArrayDeque(listOf(PcmSttResult.Success("Thank you for watching", "en")))
+        )
+        h.engine.setActive(true)
+        h.engine.pushSamples(chunkAudio())
+        assertTrue(awaitUntil { h.calls.size == 1 })
+        Thread.sleep(250)
+        assertTrue(h.cues.isEmpty())
+        assertTrue(h.segments.isEmpty())
+        h.engine.close()
+    }
+
+    @Test
+    fun setActiveFalse_discardsLateResult_andResumesCleanly() {
+        val started = CompletableDeferred<Unit>()
+        val gate = CompletableDeferred<Unit>()
+        var call = 0
+        val cues: MutableList<Cue> = Collections.synchronizedList(mutableListOf())
+        val engine = ExoPcmSubtitleEngine(
+            sourceLangCode = { "en" },
+            targetLangCode = { "ko" },
+            onResult = { o, t, f -> cues.add(Cue(o, t, f)) },
+            apiKeyProvider = { "test-key" },
+            groqTranscribe = { _, _, _ ->
+                val idx = ++call
+                if (idx == 1) {
+                    started.complete(Unit)
+                    gate.await()
+                    PcmSttResult.Success("late result", "en")
+                } else {
+                    PcmSttResult.Success("fresh result", "en")
+                }
+            },
+            translateFn = { text, _, _ -> "번역:$text" },
+            delayFn = {}
+        )
+        engine.setActive(true)
+        engine.pushSamples(chunkAudio())
+        runBlocking { withTimeout(2000) { started.await() } }
+
+        // 일시정지/해제 상황: 캡처 비활성화 → 진행 중이던 결과는 폐기돼야 한다
+        engine.setActive(false)
+        runBlocking {
+            gate.complete(Unit)
+            delay(250)
+        }
+        assertTrue("late result must be discarded", cues.none { it.original.contains("late") })
+        assertTrue(engine.pendingChunks == 0)
+
+        // 다시 활성화하면 새 청크가 정상 처리된다
+        engine.setActive(true)
+        engine.pushSamples(chunkAudio())
+        assertTrue(awaitUntil { cues.any { it.isFinal && it.original == "fresh result" } })
+        engine.close()
+    }
+}

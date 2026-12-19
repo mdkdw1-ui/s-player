@@ -93,6 +93,28 @@ object WebLayoutPolicy {
     fun localSttChipLabel(running: Boolean, percent: Int, segments: Int): String =
         if (running) "📝 STT ${percent.coerceIn(0, 100)}%" else "📝 자막 $segments"
 
+    // ===== v0.8.9: ExoPlayer PCM 실시간 자막 상태 배지 =====
+    /**
+     * 실시간 자막 상태 문구. null 이면 배지를 숨긴다.
+     * - listening → "🎧 듣는 중..."
+     * - transcribing → "📝 인식 중..."
+     * - translating → "🌐 번역 중..."
+     * - error → "⚠ 메시지" (비어 있으면 "자막 오류", 너무 길면 24자로 자름)
+     */
+    fun liveCaptionBadgeText(stage: String, message: String = ""): String? = when (stage) {
+        "listening" -> "🎧 듣는 중..."
+        "transcribing" -> "📝 인식 중..."
+        "translating" -> "🌐 번역 중..."
+        "error" -> "⚠ " + message.trim().ifBlank { "자막 오류" }.take(24)
+        else -> null
+    }
+
+    fun isLiveCaptionError(stage: String): Boolean = stage == "error"
+
+    /** v0.8.9: 로컬 1줄 컨트롤 바의 실시간 자막 상태 칩 라벨 (null 이면 칩 숨김). */
+    fun localLiveStatusChipLabel(stage: String, message: String = ""): String? =
+        liveCaptionBadgeText(stage, message)
+
     /** v0.8.8: STT 결과 패널에서 영상으로 돌아가는 닫기 버튼 라벨. */
     fun sttPanelCloseLabel(): String = "▶ 영상으로"
 

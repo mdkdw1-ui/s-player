@@ -17,9 +17,26 @@ class Resampler(private val sourceRate: Int, private val targetRate: Int) {
         if (sourceRate == targetRate) return input
         val n = input.size
         if (n == 0) return FloatArray(0)
+        val out = FloatArray(estimateOutputSize(n))
+        val outCount = processInto(input, n, out)
+        return if (outCount == out.size) out else out.copyOf(outCount)
+    }
 
-        val estimate = ((n / step).toInt() + 2).coerceAtLeast(1)
-        val out = FloatArray(estimate)
+    /**
+     * [input] 의 앞 [length] 개 샘플을 리샘플해 [out] 에 기록하고 기록한 샘플 수를 반환한다.
+     * 실시간 PCM 경로에서 버퍼마다 새 배열을 할당하지 않기 위한 allocation-free 경로다.
+     * [out].size 는 [estimateOutputSize] 이상이어야 한다.
+     */
+    fun processInto(input: FloatArray, length: Int, out: FloatArray): Int {
+        val n = length.coerceAtMost(input.size)
+        if (n <= 0) return 0
+        if (sourceRate == targetRate) {
+            val copy = n.coerceAtMost(out.size)
+            System.arraycopy(input, 0, out, 0, copy)
+            prevSample = input[n - 1]
+            lastChunkSize = n
+            return copy
+        }
         var outCount = 0
         var pos = nextOutPos
 
@@ -51,7 +68,13 @@ class Resampler(private val sourceRate: Int, private val targetRate: Int) {
         prevSample = input[n - 1]
         lastChunkSize = n
         nextOutPos = pos - n
-        return out.copyOf(outCount)
+        return outCount
+    }
+
+    /** [processInto] 출력 버퍼에 필요한 최소 크기(샘플 수). */
+    fun estimateOutputSize(inputLength: Int): Int {
+        if (sourceRate == targetRate) return inputLength.coerceAtLeast(0)
+        return ((inputLength / step).toInt() + 2).coerceAtLeast(1)
     }
 
     /**

@@ -89,6 +89,14 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
     val silentSubtitleMode by vm.silentSubtitleMode.collectAsState()
     val detectedMediaUrl by vm.detectedMediaUrl.collectAsState()
     val videoRevealSignal by vm.videoRevealSignal.collectAsState()
+    val liveCaption by vm.liveCaption.collectAsState()
+    val pcmLiveEnabled by vm.pcmLiveEnabled.collectAsState()
+
+    // v0.8.9: 무음/로컬 모드에서 실시간 자막 파이프라인이 작동 중임을 보여주는 상태 배지 문구
+    val liveStatusText = if (pcmLiveEnabled || liveCaption.active) {
+        WebLayoutPolicy.liveCaptionBadgeText(liveCaption.stage, liveCaption.message)
+    } else null
+    val liveStatusIsError = WebLayoutPolicy.isLiveCaptionError(liveCaption.stage)
 
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var webCanGoBack by remember { mutableStateOf(false) }
@@ -499,7 +507,9 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                 sttPercent = sttState.percent,
                 sttSegments = sttState.segments.size,
                 onOpenStt = { sttPanelOpen = true },
-                onBackToWeb = { vm.setMode(PlayerMode.WEBVIEW) }
+                onBackToWeb = { vm.setMode(PlayerMode.WEBVIEW) },
+                liveStatusText = liveStatusText,
+                liveStatusIsError = liveStatusIsError
             )
         }
         } else {
@@ -1315,6 +1325,11 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                         onPlaybackPosition = { vm.updatePlaybackPosition(it) },
                         useExternalSubtitle = streamingStt || subtitleTrack.isNotEmpty(),
                         muted = silentSubtitleMode,
+                        livePcmEnabled = pcmLiveEnabled && subtitleEnabled,
+                        liveStatusText = liveStatusText,
+                        liveStatusIsError = liveStatusIsError,
+                        onPcmSamples16k = { samples, length -> vm.onPcmSamples16k(samples, length) },
+                        onPcmCaptureActive = { active -> vm.onPcmCaptureState(active) },
                         modifier = Modifier.fillMaxSize()
                     )
                     PlayerMode.WEBVIEW -> WebViewBox(
@@ -1662,7 +1677,9 @@ private fun LocalCompactControlBar(
     sttPercent: Int,
     sttSegments: Int,
     onOpenStt: () -> Unit,
-    onBackToWeb: () -> Unit
+    onBackToWeb: () -> Unit,
+    liveStatusText: String? = null,
+    liveStatusIsError: Boolean = false
 ) {
     Row(
         modifier = Modifier
@@ -1701,6 +1718,17 @@ private fun LocalCompactControlBar(
             height = 30.dp,
             fontSize = 10
         )
+        if (liveStatusText != null) {
+            GlassBadge(
+                text = liveStatusText,
+                tint = if (liveStatusIsError) Color(0xFFFCA5A5) else Color(0xFFBAE6FD),
+                dotColor = if (liveStatusIsError) SPalette.LiveRed else SPalette.Sky,
+                background = Color(0x990B1126),
+                fontSize = 10,
+                horizontalPadding = 8.dp,
+                verticalPadding = 2.dp
+            )
+        }
         if (sttRunning || sttSegments > 0) {
             GlassSelectChip(
                 selected = sttRunning,

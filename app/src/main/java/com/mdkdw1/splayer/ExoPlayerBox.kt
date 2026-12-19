@@ -1,6 +1,7 @@
 package com.mdkdw1.splayer
 
 import android.app.Activity
+import android.content.Context
 import android.content.pm.ActivityInfo
 import android.graphics.Canvas
 import android.graphics.Color as AndroidColor
@@ -29,9 +30,16 @@ import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackParameters
+import androidx.media3.common.Player
+import androidx.media3.common.audio.AudioProcessor
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioSink
+import androidx.media3.exoplayer.audio.TeeAudioProcessor
 import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
+import com.mdkdw1.splayer.audio.ExoPcmAudioTap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -48,15 +56,68 @@ fun ExoPlayerBox(
     useExternalSubtitle: Boolean = false,
     /** true 면 스피커 출력만 0(무음)으로 두고 자막만 표시한다. */
     muted: Boolean = false,
+    /** v0.8.9: ExoPlayer 가 디코딩하는 PCM 을 TeeAudioProcessor 로 가로채 실시간 자막을 만든다. */
+    livePcmEnabled: Boolean = false,
+    /** v0.8.9: 좌상단 HUD 에 표시할 실시간 자막 상태 문구 (듣는 중... / 번역 중... / 오류). */
+    liveStatusText: String? = null,
+    liveStatusIsError: Boolean = false,
+    /** v0.8.9: 16kHz 모노 PCM (재사용 버퍼, 샘플 수). 호출이 끝나기 전에 소비해야 한다. */
+    onPcmSamples16k: ((FloatArray, Int) -> Unit)? = null,
+    /** v0.8.9: PCM 캡처 실제 on/off (재생 중 && 자막 ON && PCM 자막 ON) 알림. */
+    onPcmCaptureActive: ((Boolean) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     var isFullscreen by remember { mutableStateOf(false) }
 
+    // v0.8.9: TeeAudioProcessor 로 디코딩 PCM 을 가로채는 sink.
+    // (볼륨 0 이어도 AudioProcessor 로 들어오는 원본 PCM 은 그대로 들어온다.)
+    val pcmSamplesState = rememberUpdatedState(onPcmSamples16k)
+    val pcmActiveState = rememberUpdatedState(onPcmCaptureActive)
+    val pcmTap = remember {
+        ExoPcmAudioTap(onSamples16k = { samples, length -> pcmSamplesState.value?.invoke(samples, length) })
+    }
+    val renderersFactory = remember {
+        object : DefaultRenderersFactory(context) {
+            override fun buildAudioSink(
+                context: Context,
+                enableFloatOutput: Boolean,
+                enableAudioTrackPlaybackParams: Boolean
+            ): AudioSink {
+                return DefaultAudioSink.Builder(context)
+                    .setAudioProcessors(arrayOf<AudioProcessor>(TeeAudioProcessor(pcmTap)))
+                    .setEnableFloatOutput(enableFloatOutput)
+                    .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
+                    .build()
+            }
+        }
+    }
+
     val player = remember {
-        ExoPlayer.Builder(context).build().apply {
+        ExoPlayer.Builder(context, renderersFactory).build().apply {
             playWhenReady = true
             volume = if (muted) 0f else 1f
+        }
+    }
+
+    // v0.8.9: 재생 중일 때만 PCM 을 수집한다. 일시정지·자막 OFF·화면 이탈 시 수집/STT 를 멈춘다.
+    var isPlaying by remember { mutableStateOf(false) }
+    DisposableEffect(player) {
+        val listener = object : Player.Listener {
+            override fun onIsPlayingChanged(playing: Boolean) {
+                isPlaying = playing
+            }
+        }
+        player.addListener(listener)
+        if (player.isPlaying) isPlaying = true
+        onDispose { player.removeListener(listener) }
+    }
+    val pcmCaptureActive = livePcmEnabled && subtitleEnabled && isPlaying
+    LaunchedEffect(pcmCaptureActive) {
+        pcmTap.setCapturing(pcmCaptureActive)
+        pcmActiveState.value?.invoke(pcmCaptureActive)
+        if (pcmCaptureActive) {
+            LogBus.log("ExoPcm", "PCM 실시간 자막 캡처 시작")
         }
     }
 
@@ -168,6 +229,10 @@ fun ExoPlayerBox(
     DisposableEffect(Unit) {
         onDispose {
             try {
+                pcmTap.setCapturing(false)
+                pcmActiveState.value?.invoke(false)
+            } catch (_: Exception) {}
+            try {
                 player.pause()
                 player.release()
             } catch (_: Exception) {}
@@ -225,8 +290,8 @@ fun ExoPlayerBox(
             }
         )
 
-        // 반투명 다크 캡슐 HUD 배지 (무음 자막 모드 / 현재 배속)
-        if (mutedHud != null || speedHud != null) {
+        // 반투명 다크 캡슐 HUD 배지 (무음 자막 모드 / 실시간 자막 상태 / 현재 배속)
+        if (mutedHud != null || speedHud != null || liveStatusText != null) {
             Row(
                 modifier = Modifier
                     .align(Alignment.TopStart)
@@ -239,6 +304,15 @@ fun ExoPlayerBox(
                         text = mutedHud,
                         tint = Color(0xFFFECACA),
                         dotColor = SPalette.LiveRed,
+                        background = Color(0x990B1126),
+                        fontSize = 11
+                    )
+                }
+                if (liveStatusText != null) {
+                    GlassBadge(
+                        text = liveStatusText,
+                        tint = if (liveStatusIsError) Color(0xFFFCA5A5) else Color(0xFFBAE6FD),
+                        dotColor = if (liveStatusIsError) SPalette.LiveRed else SPalette.Sky,
                         background = Color(0x990B1126),
                         fontSize = 11
                     )

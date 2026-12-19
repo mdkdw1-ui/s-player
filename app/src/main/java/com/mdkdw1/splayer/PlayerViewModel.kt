@@ -6,6 +6,7 @@ import android.net.Uri
 import android.os.Build
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.mdkdw1.splayer.audio.AudioPaths
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -38,6 +39,13 @@ data class SttState(
     val segments: List<SubtitlePipeline.Segment> = emptyList(),
     val srtPath: String? = null,
     val engine: String? = null   // "textra", "google", "cache", "original"
+)
+
+/** v0.8.9: ExoPlayer PCM 실시간 자막 상태 (UI 배지용). */
+data class LiveCaptionState(
+    val active: Boolean = false,
+    val stage: String = "",     // listening / transcribing / translating / error / idle
+    val message: String = ""
 )
 
 data class WhisperModelStatus(
@@ -129,6 +137,13 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     private val _videoRevealSignal = MutableStateFlow(0)
     val videoRevealSignal: StateFlow<Int> = _videoRevealSignal
 
+    // v0.8.9: ExoPlayer TeeAudioProcessor 실시간 PCM 자막 on/off 및 상태
+    private val _pcmLiveEnabled = MutableStateFlow(false)
+    val pcmLiveEnabled: StateFlow<Boolean> = _pcmLiveEnabled
+
+    private val _liveCaption = MutableStateFlow(LiveCaptionState())
+    val liveCaption: StateFlow<LiveCaptionState> = _liveCaption
+
     // ===== 실시간 자막 트랙 (오버레이용) =====
     private val _subtitleTrack = MutableStateFlow<List<SubtitlePipeline.Segment>>(emptyList())
     val subtitleTrack: StateFlow<List<SubtitlePipeline.Segment>> = _subtitleTrack
@@ -170,6 +185,9 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     @Volatile
     private var pipeline: TranslationPipeline? = null
 
+    // v0.8.9: ExoPlayer 디코딩 PCM → VAD 청킹 → Groq STT → 번역 → 자막
+    private var pcmEngine: ExoPcmSubtitleEngine? = null
+
     // 플로팅 자막창 버튼 등 다른 화면에서 배속 보정이 바뀌면 VM 상태/엔진에 즉시 반영
     private val speedListener: (Float) -> Unit = { v ->
         _speedCorrection.value = v
@@ -197,6 +215,86 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         }
         AudioCaptureService.onRawLevel = { _rawLevel.value = it }
         AudioCaptureService.onLevel = { _outLevel.value = it }
+
+        // v0.8.9: ExoPlayer 무음 자막 모드 실시간 PCM 자막 엔진 (볼륨 0 이어도 원본 PCM 수집)
+        pcmEngine = ExoPcmSubtitleEngine(
+            sourceLangCode = { _sourceLang.value.code },
+            targetLangCode = { "ko" },
+            onStatus = { stage, message ->
+                _liveCaption.update { it.copy(stage = stage, message = message) }
+            },
+            onResult = { original, translated, isFinal ->
+                _subtitle.value = SubtitleCue(original, translated, isFinal)
+            },
+            onSegment = { seg -> addSegment(seg) },
+            onLanguageDetected = { lang -> _detectedLang.value = lang },
+            localFallback = { wavBytes, lang -> localWhisperFallback(wavBytes, lang) },
+            positionProvider = { _playbackPositionMs.value }
+        )
+    }
+
+    // ============ v0.8.9 ExoPlayer PCM 실시간 자막 ============
+    /** ExoPlayer 오디오 스레드에서 16kHz 모노 PCM 버퍼를 받는다(버퍼는 호출 동안만 유효). */
+    fun onPcmSamples16k(samples: FloatArray, length: Int = samples.size) {
+        pcmEngine?.pushSamples(samples, length)
+    }
+
+    /** ExoPlayerBox 의 PCM 캡처 상태(재생 중 && 자막 ON && PCM 자막 ON)가 바뀔 때 호출. */
+    fun onPcmCaptureState(active: Boolean) {
+        pcmEngine?.setActive(active)
+        _liveCaption.update {
+            it.copy(
+                active = active,
+                stage = if (active) "listening" else "idle",
+                message = if (active) it.message else ""
+            )
+        }
+        LogBus.log("VM", "PCM 실시간 자막 캡처 ${if (active) "시작" else "중지"}")
+    }
+
+    /** Groq 실패 시 로컬 Whisper 모델이 설치돼 있으면 오프라인 폴백으로 청크를 인식한다. */
+    private suspend fun localWhisperFallback(wavBytes: ByteArray, language: String): String? {
+        val app = getApplication<Application>()
+        val selected = _whisperModel.value.model
+        val model = if (!selected.isCloud && WhisperModelDownloader.isInstalled(app, selected)) {
+            selected
+        } else {
+            WhisperModel.values().firstOrNull { !it.isCloud && WhisperModelDownloader.isInstalled(app, it) }
+        }
+        if (model == null) return null
+        val cached = WhisperModelStorage.copyToCache(app, model) ?: return null
+        val tmp = java.io.File(AudioPaths.audioDir(app), "live_pcm_${System.currentTimeMillis()}.wav")
+        return try {
+            tmp.writeBytes(wavBytes)
+            val sb = StringBuilder()
+            val threads = Runtime.getRuntime().availableProcessors().coerceAtMost(8)
+            val ok = WhisperBridge.transcribe(
+                modelPath = cached.absolutePath,
+                wavPath = tmp.absolutePath,
+                language = language,
+                threads = threads,
+                callback = object : WhisperBridge.SegmentCallback {
+                    override fun onSegment(startMs: Long, endMs: Long, text: String) {
+                        val t = text.trim()
+                        if (t.isNotEmpty()) {
+                            if (sb.isNotEmpty()) sb.append(' ')
+                            sb.append(t)
+                        }
+                    }
+                    override fun onProgress(percent: Int) {}
+                    override fun onComplete() {}
+                    override fun onLog(msg: String) { LogBus.log("JNI", msg) }
+                }
+            )
+            if (ok) sb.toString().trim().ifEmpty { null } else null
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            LogBus.log("PCM-STT", "로컬 Whisper 폴백 예외: ${e.message}")
+            null
+        } finally {
+            try { tmp.delete() } catch (_: Throwable) {}
+        }
     }
 
     // ============ Whisper 모델 ============
@@ -412,6 +510,10 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun runUrlSttStreaming(url: String) {
+        // v0.8.9: 수동 URL STT 와 ExoPlayer PCM 실시간 자막이 같은 영상을 중복 STT 하지 않게 한다.
+        _pcmLiveEnabled.value = false
+        pcmEngine?.setActive(false)
+
         // 선택한 로컬 모델이 아직 설치되어 있지 않으면 스트림 자막은 Groq 클라우드로 대체한다.
         // (감지된 스트림 원탭/무음 자막 모드가 별도 설정 없이 바로 동작하도록)
         val selected = _whisperModel.value.model
@@ -510,7 +612,20 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun toggleSubtitle() {
-        _subtitleEnabled.value = !_subtitleEnabled.value
+        val next = !_subtitleEnabled.value
+        _subtitleEnabled.value = next
+        if (!next) {
+            // 자막 OFF: PCM 수집·STT 를 멈추고 표시 중이던 자막을 지운다.
+            _pcmLiveEnabled.value = false
+            pcmEngine?.setActive(false)
+            _subtitle.value = SubtitleCue()
+            _liveCaption.update { it.copy(active = false, stage = "", message = "") }
+        } else if (_mode.value == PlayerMode.LOCAL && _videoUrl.value.startsWith("http") && !_streamingStt.value) {
+            // 자막을 다시 켜면(이미 첫 자막이 나온 뒤일 수도 있음) PCM 실시간 자막을 재개한다.
+            // 수동 STT 타임라인(subtitleTrack)과 겹쳐 이중 오버레이가 되지 않게 비운다.
+            clearSubtitleTrack()
+            _pcmLiveEnabled.value = true
+        }
     }
 
     fun setSourceLang(lang: SttSourceLang) {
@@ -540,11 +655,20 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         LogBus.log("VM", "무음 자막 모드 ${if (on) "ON" else "OFF"}")
         if (on) {
             val url = _videoUrl.value
-            if (_mode.value == PlayerMode.LOCAL && url.startsWith("http") &&
-                !_streamingStt.value && _subtitleTrack.value.isEmpty()
-            ) {
-                LogBus.log("VM", "무음 자막 모드 → 스트림 자막 자동 시작")
-                runUrlSttStreaming(url)
+            if (_mode.value == PlayerMode.LOCAL && url.startsWith("http") && _subtitleEnabled.value) {
+                // v0.8.9: URL 전체 다운로드 STT 대신 ExoPlayer 실시간 PCM 자막을 바로 켠다(중복 STT 방지).
+                if (_streamingStt.value) {
+                    streamSttJob?.cancel()
+                    streamSttJob = null
+                    streamSttGeneration++
+                    _streamingStt.value = false
+                    _sttState.update { it.copy(running = false) }
+                }
+                if (!_pcmLiveEnabled.value) {
+                    clearSubtitleTrack()
+                    LogBus.log("VM", "무음 자막 모드 → ExoPlayer 실시간 PCM 자막 시작")
+                    _pcmLiveEnabled.value = true
+                }
             }
         }
     }
@@ -567,8 +691,8 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
     /**
      * 감지된/직접 미디어 URL 을 앱 내 ExoPlayer 로 원탭 재생한다.
-     * silent=true 면 스피커(플레이어) 볼륨을 0으로 두고, 스트림 원음 기반 SubtitlePipeline 자막을 생성한다.
-     * 기기 미디어 볼륨이 0이어도 자막이 정상 생성된다.
+     * silent=true 면 스피커(플레이어) 볼륨을 0으로 두고, ExoPlayer 가 디코딩하는 원본 PCM 을
+     * TeeAudioProcessor 로 실시간 수집해 자막을 만든다(볼륨 0·기기 미디어 볼륨 0 이어도 자막 생성).
      */
     fun playMediaInApp(url: String, silent: Boolean = true) {
         val target = url.trim()
@@ -579,10 +703,24 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         _detectedMediaUrl.value = null
         // v0.8.8: STT 결과 패널/펼친 도구 카드를 닫아 ExoPlayerBox 영상이 바로 보이게 한다.
         _videoRevealSignal.update { it + 1 }
-        LogBus.log("VM", "앱 내 플레이어 재생: ${target.take(100)} (무음=$silent)")
-        if (target.startsWith("http")) {
-            runUrlSttStreaming(target)
-        }
+
+        // v0.8.9: URL 전체 다운로드 스트리밍 STT(기존 runUrlSttStreaming)는 취소하고
+        // ExoPlayer 실시간 PCM 자막을 우선 사용한다(중복 STT 호출 방지).
+        streamSttJob?.cancel()
+        streamSttJob = null
+        streamSttGeneration++
+        _streamingStt.value = false
+        resetSegmentBuffer()
+        clearSubtitleTrack()
+        _lastStreamInfo.value = null
+        _subtitle.value = SubtitleCue()
+        _sttState.value = SttState()
+        _liveCaption.value = LiveCaptionState()
+
+        val pcm = _subtitleEnabled.value
+        _pcmLiveEnabled.value = pcm
+        if (!pcm) pcmEngine?.setActive(false)
+        LogBus.log("VM", "앱 내 플레이어 재생: ${target.take(100)} (무음=$silent, PCM실시간자막=$pcm)")
     }
 
     fun runLocalStt(uri: Uri) {
@@ -708,6 +846,11 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         _sttState.value = SttState()
         _streamingStt.value = false
         _detectedLang.value = null
+        _subtitle.value = SubtitleCue()
+        if (_mode.value == PlayerMode.LOCAL && _subtitleEnabled.value && _videoUrl.value.startsWith("http")) {
+            clearSubtitleTrack()
+            _pcmLiveEnabled.value = true
+        }
     }
 
     // ============ 캡처/웹 ============
@@ -806,6 +949,17 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         // v0.8.8: LOCAL 로 전환하면 영상이 가려지지 않도록 패널/도구를 닫는다.
         if (m == PlayerMode.LOCAL && prev != PlayerMode.LOCAL) {
             _videoRevealSignal.update { it + 1 }
+            // v0.8.9: LOCAL 진입 시 조건(무음 모드 또는 자막 없음)이 맞으면 PCM 실시간 자막 자동 시작
+            if (_subtitleEnabled.value && _videoUrl.value.startsWith("http") &&
+                (_silentSubtitleMode.value || _sttState.value.segments.isEmpty()) && !_streamingStt.value
+            ) {
+                clearSubtitleTrack()
+                _pcmLiveEnabled.value = true
+            }
+        }
+        if (m == PlayerMode.WEBVIEW && _pcmLiveEnabled.value) {
+            _pcmLiveEnabled.value = false
+            pcmEngine?.setActive(false)
         }
     }
     fun setSpeed(s: Float) { _speed.value = s.coerceIn(0.25f, 4.0f) }
@@ -847,6 +1001,8 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         SpeedCorrection.removeListener(speedListener)
         pipeline?.close()
         pipeline = null
+        pcmEngine?.close()
+        pcmEngine = null
         AudioCaptureService.onSamples = null
         AudioCaptureService.onRawLevel = null
         AudioCaptureService.onLevel = null
