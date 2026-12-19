@@ -35,9 +35,28 @@ class WebLayoutPolicyTest {
     }
 
     @Test
-    fun localMode_controlsAlwaysShown() {
-        assertTrue(WebLayoutPolicy.showExpandedControls(isWebMode = false, webToolsExpanded = false))
-        assertTrue(WebLayoutPolicy.showWebOptionChips(isWebMode = false, webToolsExpanded = false))
+    fun webMode_controlsHiddenWhileSttPanelOpen() {
+        assertFalse(WebLayoutPolicy.showExpandedControls(isWebMode = true, webToolsExpanded = true, sttPanelOpen = true))
+        assertFalse(WebLayoutPolicy.showWebOptionChips(isWebMode = true, webToolsExpanded = true, sttPanelOpen = true))
+    }
+
+    @Test
+    fun localMode_controlsHiddenByDefault() {
+        // v0.8.8: 로컬(무음 자막) 모드도 대형 카드·배속 슬라이더·자막 패널 기본 접힘
+        assertFalse(WebLayoutPolicy.showExpandedControls(isWebMode = false, webToolsExpanded = false))
+        assertFalse(WebLayoutPolicy.showWebOptionChips(isWebMode = false, webToolsExpanded = false))
+    }
+
+    @Test
+    fun localMode_controlsShownWhenToolsExpanded() {
+        assertTrue(WebLayoutPolicy.showExpandedControls(isWebMode = false, webToolsExpanded = true))
+        // 웹 전용 옵션 칩은 로컬 모드에서 펼쳐도 표시하지 않는다
+        assertFalse(WebLayoutPolicy.showWebOptionChips(isWebMode = false, webToolsExpanded = true))
+    }
+
+    @Test
+    fun localMode_controlsHiddenWhileSttPanelOpen() {
+        assertFalse(WebLayoutPolicy.showExpandedControls(isWebMode = false, webToolsExpanded = true, sttPanelOpen = true))
     }
 
     @Test
@@ -157,5 +176,100 @@ class WebLayoutPolicyTest {
         assertEquals("4.00x", WebLayoutPolicy.speedLabel(9f))
         assertEquals("0.25x", WebLayoutPolicy.speedLabel(0.1f))
         assertEquals("1.00x", WebLayoutPolicy.speedLabel(Float.NaN))
+    }
+
+    // ===== v0.8.8: LOCAL(무음 자막) 모드 풀사이즈 =====
+
+    @Test
+    fun localTools_defaultCollapsed() {
+        assertFalse(WebLayoutPolicy.LOCAL_TOOLS_DEFAULT_EXPANDED)
+        assertFalse(WebLayoutPolicy.showExpandedControls(isWebMode = false, webToolsExpanded = WebLayoutPolicy.LOCAL_TOOLS_DEFAULT_EXPANDED))
+    }
+
+    @Test
+    fun localCompactBar_heightWithinTargetRange() {
+        assertTrue(WebLayoutPolicy.isCompactLocalBarHeight())
+        assertTrue(WebLayoutPolicy.LOCAL_COMPACT_BAR_HEIGHT_DP in 36f..40f)
+        assertTrue(WebLayoutPolicy.isCompactLocalBarHeight(36f))
+        assertTrue(WebLayoutPolicy.isCompactLocalBarHeight(40f))
+        assertFalse(WebLayoutPolicy.isCompactLocalBarHeight(35.9f))
+        assertFalse(WebLayoutPolicy.isCompactLocalBarHeight(40.1f))
+    }
+
+    @Test
+    fun localCompactBar_onlyVisibleInLocalModeWithPanelClosed() {
+        assertTrue(WebLayoutPolicy.showLocalCompactBar(isLocalMode = true, sttPanelOpen = false))
+        assertFalse(WebLayoutPolicy.showLocalCompactBar(isLocalMode = true, sttPanelOpen = true))
+        assertFalse(WebLayoutPolicy.showLocalCompactBar(isLocalMode = false, sttPanelOpen = false))
+    }
+
+    @Test
+    fun localChrome_meets80Percent_onTypicalPhones() {
+        // 640dp(소형) ~ 900dp(대형) 화면에서 영상 영역이 항상 80% 이상
+        for (h in listOf(640f, 720f, 800f, 873f, 900f)) {
+            assertTrue("height=$h chrome=${WebLayoutPolicy.localChromeFraction(h)}",
+                WebLayoutPolicy.meetsLocalFullSizeTarget(h))
+            assertTrue("height=$h fraction=${WebLayoutPolicy.localVideoViewportFraction(h)}",
+                WebLayoutPolicy.localVideoViewportFraction(h) >= 0.80f)
+        }
+    }
+
+    @Test
+    fun localChrome_fails80Percent_onlyWhenOverExpandedOrExtremelyShort() {
+        // 예전처럼 로컬에서 대형 카드 4층이 펼쳐져 상단 크롬이 300dp 쌓이면 800dp 화면에서 62.5% → 미달
+        assertFalse(WebLayoutPolicy.meetsLocalFullSizeTarget(screenHeightDp = 800f, chromeHeightDp = 300f))
+        // 102 / 480 = 21.25% > 20% → 80% 미달
+        assertFalse(WebLayoutPolicy.meetsLocalFullSizeTarget(480f))
+        // 102 / 510 = 20% 경계 → 영상 80%
+        assertEquals(0.80f, WebLayoutPolicy.localVideoViewportFraction(510f), 0.0001f)
+    }
+
+    @Test
+    fun localChrome_videoFractionIsComplement() {
+        assertEquals(0.875f, WebLayoutPolicy.localVideoViewportFraction(screenHeightDp = 816f), 0.0001f)
+        assertEquals(0f, WebLayoutPolicy.localChromeFraction(0f), 0.0001f)
+        assertEquals(0f, WebLayoutPolicy.localChromeFraction(800f, Float.NaN), 0.0001f)
+    }
+
+    @Test
+    fun localCompactBar_labelsAreCompact() {
+        assertEquals("자막 ON", WebLayoutPolicy.localSubtitleToggleLabel(true))
+        assertEquals("자막 OFF", WebLayoutPolicy.localSubtitleToggleLabel(false))
+        assertEquals("🔇 무음 ON", WebLayoutPolicy.localSilentToggleLabel(true))
+        assertEquals("🔇 무음", WebLayoutPolicy.localSilentToggleLabel(false))
+        assertEquals("⚡ 1.00x", WebLayoutPolicy.localSpeedChipLabel(1f))
+        assertEquals("⚡ 2.00x", WebLayoutPolicy.localSpeedChipLabel(2f))
+        assertEquals("📝 STT 34%", WebLayoutPolicy.localSttChipLabel(true, 34, 0))
+        assertEquals("📝 STT 100%", WebLayoutPolicy.localSttChipLabel(true, 140, 0))
+        assertEquals("📝 자막 3", WebLayoutPolicy.localSttChipLabel(false, 100, 3))
+    }
+
+    @Test
+    fun webReturnButton_labelsAndOneTap() {
+        assertEquals("🌐 웹", WebLayoutPolicy.webReturnLabel())
+        assertEquals("🌐 웹으로", WebLayoutPolicy.localWebReturnChipLabel())
+        assertEquals("▶ 영상으로", WebLayoutPolicy.sttPanelCloseLabel())
+    }
+
+    @Test
+    fun cycleSpeedPreset_walksAllPresetsAndWraps() {
+        assertEquals(1.0f, WebLayoutPolicy.cycleSpeedPreset(0.5f), 0.0001f)
+        assertEquals(1.5f, WebLayoutPolicy.cycleSpeedPreset(1.0f), 0.0001f)
+        assertEquals(2.0f, WebLayoutPolicy.cycleSpeedPreset(1.5f), 0.0001f)
+        assertEquals(3.0f, WebLayoutPolicy.cycleSpeedPreset(2.0f), 0.0001f)
+        assertEquals(4.0f, WebLayoutPolicy.cycleSpeedPreset(3.0f), 0.0001f)
+        assertEquals(0.5f, WebLayoutPolicy.cycleSpeedPreset(4.0f), 0.0001f)
+    }
+
+    @Test
+    fun cycleSpeedPreset_handlesInBetweenAndInvalidValues() {
+        // 0.7 은 가장 가까운 0.5 다음인 1.0 으로
+        assertEquals(1.0f, WebLayoutPolicy.cycleSpeedPreset(0.7f), 0.0001f)
+        // NaN 은 1.0x 로 간주해 다음 프리셋 1.5x 로
+        assertEquals(1.5f, WebLayoutPolicy.cycleSpeedPreset(Float.NaN), 0.0001f)
+        // 0.25x 로 클램프 → 최저 프리셋 0.5x 다음인 1.0x
+        assertEquals(1.0f, WebLayoutPolicy.cycleSpeedPreset(0.01f), 0.0001f)
+        // 4.0x 로 클램프 → 순환해서 0.5x
+        assertEquals(0.5f, WebLayoutPolicy.cycleSpeedPreset(99f), 0.0001f)
     }
 }

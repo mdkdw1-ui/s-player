@@ -23,14 +23,6 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.BugReport
-import androidx.compose.material.icons.filled.Folder
-import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.*
@@ -96,6 +88,7 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
     val externalLiveOn by vm.externalLiveOn.collectAsState()
     val silentSubtitleMode by vm.silentSubtitleMode.collectAsState()
     val detectedMediaUrl by vm.detectedMediaUrl.collectAsState()
+    val videoRevealSignal by vm.videoRevealSignal.collectAsState()
 
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var webCanGoBack by remember { mutableStateOf(false) }
@@ -109,8 +102,16 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
     var sourceLangMenuOpen by remember { mutableStateOf(false) }
     var historyPanelOpen by remember { mutableStateOf(false) }
     var bookmarkPanelOpen by remember { mutableStateOf(false) }
-    // v0.8.7: 웹 모드에서 히어로 카드·배속 슬라이더·옵션 칩은 기본 접힘 (상단 ⚙ / ⋮ 로만 펼침)
+    // v0.8.7~0.8.8: 웹·로컬 모두 히어로 카드·배속 슬라이더·옵션 칩/자막 패널은 기본 접힘 (상단 ⚙ / ⋮ 로만 펼침)
     var webToolsExpanded by remember { mutableStateOf(WebLayoutPolicy.WEB_TOOLS_DEFAULT_EXPANDED) }
+
+    // v0.8.8: playMediaInApp()/LOCAL 전환 시 STT 결과 패널·펼친 도구를 닫아 ExoPlayerBox 영상이 바로 보이게 한다.
+    LaunchedEffect(videoRevealSignal) {
+        if (videoRevealSignal > 0) {
+            sttPanelOpen = false
+            webToolsExpanded = false
+        }
+    }
     // 원탭 외부 자막/오디오 캡처 시작 과정(오버레이 → RECORD_AUDIO → 알림 → MediaProjection)이 진행 중인지
     var pendingCaptureFlow by remember { mutableStateOf<CaptureFlow?>(null) }
     var notificationsAsked by remember { mutableStateOf(false) }
@@ -355,6 +356,25 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                                 onClick = { filePicker.launch(arrayOf("audio/*", "video/*")); moreMenuOpen = false }
                             )
                         } else {
+                            // v0.8.8: 로컬(무음 자막) 모드 — 대형 도구는 이 메뉴나 상단 ⚙ 로만 펼친다
+                            DropdownMenuItem(
+                                text = { Text(if (webToolsExpanded) "▾ 도구 접기 (배속·자막)" else "⚙ 도구 펼치기 (배속·자막)") },
+                                onClick = { webToolsExpanded = !webToolsExpanded; moreMenuOpen = false }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("📁 파일 STT") },
+                                onClick = { filePicker.launch(arrayOf("audio/*", "video/*")); moreMenuOpen = false }
+                            )
+                            if (urlInput.isNotBlank()) {
+                                DropdownMenuItem(
+                                    text = { Text("📝 URL STT (전체)") },
+                                    onClick = { vm.runUrlStt(urlInput); sttPanelOpen = true; moreMenuOpen = false }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("▶ URL STT (스트리밍)") },
+                                    onClick = { vm.runUrlSttStreaming(urlInput); sttPanelOpen = true; moreMenuOpen = false }
+                                )
+                            }
                             DropdownMenuItem(
                                 text = { Text("📜 방문 기록") },
                                 onClick = { historyPanelOpen = true; moreMenuOpen = false }
@@ -401,6 +421,9 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
         }
 
         if (!webMode) {
+        // ===== v0.8.8 로컬(무음 자막) 모드 상단 바 =====
+        // 대형 카드·배속 슬라이더·자막 패널은 기본 접힘(⚙/⋮) — 앱바 1줄 + 초슬림 1줄 컨트롤 바만 남겨
+        // ExoPlayerBox 영상이 화면의 80% 이상을 차지한다.
         TopAppBar(
             colors = TopAppBarDefaults.topAppBarColors(
                 containerColor = Color(0xE60B1226),
@@ -413,68 +436,72 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                     when {
                         sttState.running -> "S-Player STT ${sttState.percent}%"
                         captureOn -> "S-Player ●REC"
-                        mode == PlayerMode.WEBVIEW && videoFound -> "S-Player ●"
-                        mode == PlayerMode.WEBVIEW -> "S-Player (웹)"
                         else -> "S-Player (로컬)"
-                    }
+                    },
+                    maxLines = 1
                 )
             },
-            navigationIcon = {
-                if (mode == PlayerMode.WEBVIEW) {
-                    IconButton(onClick = {
-                        webViewRef?.let { wv -> if (wv.canGoBack()) wv.goBack() }
-                    }) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "뒤로")
-                    }
-                }
-            },
             actions = {
+                // v0.8.8: 무음 모드/플레이어에서 언제든 원탭으로 앱 내 웹(WEBVIEW) 복귀
+                GradientPillButton(
+                    text = WebLayoutPolicy.webReturnLabel(),
+                    onClick = { vm.setMode(PlayerMode.WEBVIEW) },
+                    modifier = Modifier.padding(end = 4.dp),
+                    height = 32.dp,
+                    fontSize = 12
+                )
+                // 도구 펼침(⚙/▾): 히어로·모델 폴더·Whisper 배너·배속 슬라이더·자막 컨트롤 패널
+                SlimWebIconButton(
+                    label = WebLayoutPolicy.toolsToggleLabel(webToolsExpanded),
+                    contentDescription = if (webToolsExpanded) "도구 접기" else "도구 펼치기",
+                    onClick = { webToolsExpanded = !webToolsExpanded },
+                    active = webToolsExpanded,
+                    size = 32.dp,
+                    fontSize = 14
+                )
+                Spacer(Modifier.width(4.dp))
                 // 실시간 로그 패널 바로 열기/닫기 (더보기 메뉴에도 있음)
-                IconButton(onClick = { logPanelOpen = !logPanelOpen }) {
-                    Icon(
-                        Icons.Default.BugReport,
-                        contentDescription = if (logPanelOpen) "로그 닫기" else "로그 보기",
-                        tint = if (logPanelOpen) SPalette.Sky else SPalette.TextSecondary
-                    )
-                }
-
-                // 파일 STT
-                IconButton(onClick = {
-                    filePicker.launch(arrayOf("audio/*", "video/*"))
-                }) {
-                    Icon(Icons.Default.Folder, contentDescription = "파일 STT")
-                }
-
-                // URL STT (기존)
-                if (urlInput.isNotBlank()) {
-                    IconButton(onClick = {
-                        vm.runUrlStt(urlInput)
-                        sttPanelOpen = true
-                    }) {
-                        Icon(Icons.Default.Translate, contentDescription = "URL STT (전체)")
-                    }
-                    // 스트리밍 STT (첫 청크 재생)
-                    IconButton(onClick = {
-                        vm.runUrlSttStreaming(urlInput)
-                        sttPanelOpen = true
-                    }) {
-                        Icon(
-                            Icons.Default.PlayArrow,
-                            contentDescription = "URL STT (스트리밍)",
-                            tint = MaterialTheme.colorScheme.primary
-                        )
-                    }
-                }
-
-                // 더보기
+                SlimWebIconButton(
+                    label = "🐞",
+                    contentDescription = if (logPanelOpen) "로그 닫기" else "로그 보기",
+                    onClick = { logPanelOpen = !logPanelOpen },
+                    active = logPanelOpen,
+                    size = 32.dp,
+                    fontSize = 12
+                )
+                Spacer(Modifier.width(4.dp))
+                // 더보기 (파일 STT·URL STT·도구 펼침 등)
                 Box {
-                    IconButton(onClick = { moreMenuOpen = true }) {
-                        Icon(Icons.Default.MoreVert, contentDescription = "더보기")
-                    }
+                    SlimWebIconButton(
+                        label = "⋮",
+                        contentDescription = "더보기",
+                        onClick = { moreMenuOpen = true },
+                        size = 32.dp,
+                        fontSize = 15
+                    )
                     moreMenuContent()
                 }
+                Spacer(Modifier.width(6.dp))
             }
         )
+
+        // ===== v0.8.8 로컬 모드 초슬림 1줄 컨트롤 바(38dp) =====
+        // [자막 ON/OFF] [🔇 무음 ON/OFF] [⚡ 배속 순환] [🌐 웹으로] (+ STT 상태)
+        if (WebLayoutPolicy.showLocalCompactBar(isLocalMode = !webMode, sttPanelOpen = sttPanelOpen)) {
+            LocalCompactControlBar(
+                subtitleEnabled = subtitleEnabled,
+                onToggleSubtitle = { vm.toggleSubtitle() },
+                silentSubtitleMode = silentSubtitleMode,
+                onToggleSilent = { vm.toggleSilentSubtitleMode() },
+                speed = speed,
+                onCycleSpeed = { vm.setSpeed(WebLayoutPolicy.cycleSpeedPreset(speed)) },
+                sttRunning = sttState.running,
+                sttPercent = sttState.percent,
+                sttSegments = sttState.segments.size,
+                onOpenStt = { sttPanelOpen = true },
+                onBackToWeb = { vm.setMode(PlayerMode.WEBVIEW) }
+            )
+        }
         } else {
             // ===== v0.8.7 웹 모드 전용 초슬림 상단 웹 바 (헤더 1줄 + 주소/탐색 1줄) =====
             // 히어로 카드·배속 슬라이더·옵션 칩은 기본 접힘 → 웹 화면이 화면의 85% 이상을 차지한다.
@@ -655,7 +682,7 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
 
         // ===== 외부 브라우저/앱 실시간 자막 바로 시작 (그라디언트 히어로 패널) =====
         // 웹 모드에서는 기본 숨김 — 상단 ⚙(또는 ⋮) 웹 도구 펼침 시에만 크게 표시
-        if (WebLayoutPolicy.showExpandedControls(webMode, webToolsExpanded)) {
+        if (WebLayoutPolicy.showExpandedControls(webMode, webToolsExpanded, sttPanelOpen)) {
         SPlayerPanel(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
             shape = RoundedCornerShape(22.dp),
@@ -813,8 +840,8 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
 
         }
 
-        // ===== 모델 저장 폴더 미지정 안내 =====
-        if (!modelFolderReady && (!webMode || webToolsExpanded)) {
+        // ===== 모델 저장 폴더 미지정 안내 (v0.8.8: 로컬 모드도 기본 숨김 — ⚙/⋮ 펼침 시에만) =====
+        if (!modelFolderReady && WebLayoutPolicy.showExpandedControls(webMode, webToolsExpanded, sttPanelOpen)) {
             SPlayerPanel(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
                 gradient = listOf(Color(0xFF2A2113), Color(0xFF14100B)),
@@ -843,8 +870,10 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
             }
         }
 
-        // ===== Whisper 모델 미설치 배너 (클라우드는 스킵) =====
-        if (!whisperModel.model.isCloud && modelFolderReady && !whisperModel.installed && (!webMode || webToolsExpanded)) {
+        // ===== Whisper 모델 미설치 배너 (클라우드는 스킵 · v0.8.8: 기본 숨김 — ⚙/⋮ 펼침 시에만) =====
+        if (!whisperModel.model.isCloud && modelFolderReady && !whisperModel.installed &&
+            WebLayoutPolicy.showExpandedControls(webMode, webToolsExpanded, sttPanelOpen)
+        ) {
             SPlayerPanel(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
                 contentPadding = PaddingValues(13.dp)
@@ -901,8 +930,10 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
         }
 
         // (v0.8.7) 미디어 스트림 감지 안내는 레이아웃을 밀지 않는 1줄 플로팅 캡슐 배너로 이동 (Box 내부)
-        // STT 진행률 (실행 중)
-        AnimatedVisibility(visible = sttState.running) {
+        // STT 진행률 (실행 중) — v0.8.8: 로컬 모드 기본 화면에서는 숨기고(제목줄 STT % 표시) 도구 펼침 시에만 노출
+        AnimatedVisibility(
+            visible = sttState.running && (webMode || WebLayoutPolicy.showExpandedControls(webMode, webToolsExpanded, sttPanelOpen))
+        ) {
             Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp)) {
                 LinearProgressIndicator(
                     progress = { sttState.percent / 100f },
@@ -1015,8 +1046,8 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
             }
         }
 
-        // 배속 슬라이더 (웹 모드에서는 기본 숨김 — ⚙ 웹 도구 펼침 시에만 표시)
-        if (WebLayoutPolicy.showExpandedControls(webMode, webToolsExpanded)) {
+        // 배속 슬라이더 (웹·로컬 모두 기본 숨김 — ⚙ 도구 펼침 + STT 패널 닫힘 시에만 표시)
+        if (WebLayoutPolicy.showExpandedControls(webMode, webToolsExpanded, sttPanelOpen)) {
         Row(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -1040,8 +1071,8 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
 
         }
 
-        // ===== 자막 컨트롤 (플레이어 모드일 때만) =====
-        if (mode == PlayerMode.LOCAL) {
+        // ===== 자막 컨트롤 (플레이어 모드 + 도구 펼침 시에만. 기본 화면은 초슬림 1줄 컨트롤 바가 대신한다) =====
+        if (mode == PlayerMode.LOCAL && WebLayoutPolicy.showExpandedControls(webMode, webToolsExpanded, sttPanelOpen)) {
             SPlayerPanel(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1162,96 +1193,102 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                 // STT 결과 패널
                 Column(modifier = Modifier.fillMaxSize().background(Color(0xFF0B1126))) {
                     Row(
-                        modifier = Modifier.fillMaxWidth().padding(8.dp),
+                        modifier = Modifier.fillMaxWidth().padding(start = 8.dp, end = 8.dp, top = 6.dp, bottom = 4.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("STT 결과 (${sttState.segments.size})", color = Color.White, fontSize = 13.sp)
-                        // === 엔진 뱃지 ===
-                        sttState.engine?.let { eng ->
-                            Spacer(Modifier.width(6.dp))
-                            val (label, color) = when (eng) {
-                                "textra" -> "NICT" to Color(0xFF7CB9E8)
-                                "google" -> "Google" to Color(0xFFF4B400)
-                                "cache" -> "캐시" to Color(0xFF9E9E9E)
-                                "original" -> "원문" to Color(0xFF9E9E9E)
-                                else -> eng to Color(0xFF9E9E9E)
-                            }
-                            Box(
-                                modifier = Modifier
-                                    .background(color.copy(alpha = 0.3f), RoundedCornerShape(4.dp))
-                                    .padding(horizontal = 6.dp, vertical = 2.dp)
-                            ) {
-                                Text(label, color = Color.White, fontSize = 10.sp)
-                            }
-                        }
-                        Spacer(Modifier.width(8.dp))
-
-                        // 언어 선택 드롭다운
-                        Box {
-                            TextButton(onClick = { sourceLangMenuOpen = true }) {
-                                val label = if (sourceLang == SttSourceLang.AUTO && detectedLang != null) {
-                                    "자동($detectedLang)"
-                                } else {
-                                    sourceLang.displayName
+                        // 왼쪽 정보/액션 묶음은 가로 스크롤로 줄이고, 닫기 버튼은 오른쪽에 항상 고정한다.
+                        Row(
+                            modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState()),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("STT 결과 (${sttState.segments.size})", color = Color.White, fontSize = 13.sp, maxLines = 1)
+                            // === 엔진 뱃지 ===
+                            sttState.engine?.let { eng ->
+                                Spacer(Modifier.width(6.dp))
+                                val (label, color) = when (eng) {
+                                    "textra" -> "NICT" to Color(0xFF7CB9E8)
+                                    "google" -> "Google" to Color(0xFFF4B400)
+                                    "cache" -> "캐시" to Color(0xFF9E9E9E)
+                                    "original" -> "원문" to Color(0xFF9E9E9E)
+                                    else -> eng to Color(0xFF9E9E9E)
                                 }
-                                Text(label, fontSize = 11.sp, color = Color(0xFFB0D0FF))
-                            }
-                            DropdownMenu(
-                                expanded = sourceLangMenuOpen,
-                                onDismissRequest = { sourceLangMenuOpen = false }
-                            ) {
-                                SttSourceLang.values().forEach { lang ->
-                                    DropdownMenuItem(
-                                        text = { Text("${lang.displayName} (${lang.code})") },
-                                        onClick = {
-                                            vm.setSourceLang(lang)
-                                            sourceLangMenuOpen = false
-                                        }
-                                    )
+                                Box(
+                                    modifier = Modifier
+                                        .background(color.copy(alpha = 0.3f), RoundedCornerShape(4.dp))
+                                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                                ) {
+                                    Text(label, color = Color.White, fontSize = 10.sp)
                                 }
                             }
-                        }
+                            Spacer(Modifier.width(4.dp))
 
-                        Spacer(Modifier.weight(1f))
-
-                        if (!sttState.running && sttState.srtPath != null) {
-                            TextButton(onClick = {
-                                val f = java.io.File(sttState.srtPath!!)
-                                if (f.exists()) {
-                                    try {
-                                        val intent = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
-                                            type = "application/x-subrip"
-                                            putExtra(
-                                                android.content.Intent.EXTRA_STREAM,
-                                                androidx.core.content.FileProvider.getUriForFile(
-                                                    ctx,
-                                                    "${ctx.packageName}.fileprovider",
-                                                    f
-                                                )
-                                            )
-                                            addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                        }
-                                        ctx.startActivity(android.content.Intent.createChooser(intent, "자막 공유"))
-                                    } catch (e: Exception) {
-                                        LogBus.log("UI", "공유 실패: ${e.message}")
+                            // 언어 선택 드롭다운
+                            Box {
+                                TextButton(onClick = { sourceLangMenuOpen = true }) {
+                                    val label = if (sourceLang == SttSourceLang.AUTO && detectedLang != null) {
+                                        "자동($detectedLang)"
+                                    } else {
+                                        sourceLang.displayName
+                                    }
+                                    Text(label, fontSize = 11.sp, color = Color(0xFFB0D0FF))
+                                }
+                                DropdownMenu(
+                                    expanded = sourceLangMenuOpen,
+                                    onDismissRequest = { sourceLangMenuOpen = false }
+                                ) {
+                                    SttSourceLang.values().forEach { lang ->
+                                        DropdownMenuItem(
+                                            text = { Text("${lang.displayName} (${lang.code})") },
+                                            onClick = {
+                                                vm.setSourceLang(lang)
+                                                sourceLangMenuOpen = false
+                                            }
+                                        )
                                     }
                                 }
-                            }) {
-                                Text("공유", fontSize = 12.sp)
                             }
-                            TextButton(onClick = {
-                                vm.playLastStream()
-                                sttPanelOpen = false
-                            }) {
-                                Text("▶ 재생", fontSize = 12.sp)
+
+                            if (!sttState.running && sttState.srtPath != null) {
+                                Spacer(Modifier.width(4.dp))
+                                CapsuleTextButton("공유", onClick = {
+                                    val f = java.io.File(sttState.srtPath!!)
+                                    if (f.exists()) {
+                                        try {
+                                            val intent = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+                                                type = "application/x-subrip"
+                                                putExtra(
+                                                    android.content.Intent.EXTRA_STREAM,
+                                                    androidx.core.content.FileProvider.getUriForFile(
+                                                        ctx,
+                                                        "${ctx.packageName}.fileprovider",
+                                                        f
+                                                    )
+                                                )
+                                                addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                            }
+                                            ctx.startActivity(android.content.Intent.createChooser(intent, "자막 공유"))
+                                        } catch (e: Exception) {
+                                            LogBus.log("UI", "공유 실패: ${e.message}")
+                                        }
+                                    }
+                                })
+                                Spacer(Modifier.width(4.dp))
+                                CapsuleTextButton("▶ 재생", onClick = {
+                                    vm.playLastStream()
+                                    sttPanelOpen = false
+                                }, tint = SPalette.TextPrimary)
                             }
                         }
-                        TextButton(onClick = { sttPanelOpen = false }) {
-                            Text("▼", fontSize = 12.sp)
-                        }
-                        TextButton(onClick = { vm.clearStt(); sttPanelOpen = false }) {
-                            Text("✕", fontSize = 12.sp)
-                        }
+                        Spacer(Modifier.width(6.dp))
+                        CapsuleTextButton("✕", onClick = { vm.clearStt(); sttPanelOpen = false }, tint = SPalette.TextSecondary)
+                        Spacer(Modifier.width(6.dp))
+                        // v0.8.8: 영상으로 돌아가는 닫기 버튼 (항상 고정·눈에 띄게)
+                        GradientPillButton(
+                            text = WebLayoutPolicy.sttPanelCloseLabel(),
+                            onClick = { sttPanelOpen = false },
+                            height = 30.dp,
+                            fontSize = 11
+                        )
                     }
                     LazyColumn(modifier = Modifier.fillMaxSize().padding(horizontal = 8.dp)) {
                         items(sttState.segments) { seg ->
@@ -1357,8 +1394,8 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
             }
         }
 
-        // STT 미니바
-        if ((sttState.running || sttState.segments.isNotEmpty()) && !sttPanelOpen) {
+        // STT 미니바 (웹 모드 전용 — v0.8.8 로컬 모드는 초슬림 컨트롤 바의 STT 칩으로 표시해 영상 영역을 침범하지 않는다)
+        if (webMode && (sttState.running || sttState.segments.isNotEmpty()) && !sttPanelOpen) {
             SPlayerPanel(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 4.dp),
                 contentPadding = PaddingValues(10.dp),
@@ -1603,6 +1640,78 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
     }
 }
 
+
+// ============================================================================
+// v0.8.8 로컬(무음 자막) 플레이어 풀사이즈용 초슬림 1줄 컨트롤 바
+// ============================================================================
+
+/**
+ * 로컬 모드에서 항상 보이는 38dp 1줄 컨트롤 바.
+ * [자막 ON/OFF] [🔇 무음 ON/OFF] [⚡ 배속 순환] [🌐 웹으로] + (STT 실행 중이면) [📝 STT n%].
+ * 가로 스크롤로 좌우 잘림을 막으며 세로 두께는 [WebLayoutPolicy.LOCAL_COMPACT_BAR_HEIGHT_DP] 로 고정한다.
+ */
+@Composable
+private fun LocalCompactControlBar(
+    subtitleEnabled: Boolean,
+    onToggleSubtitle: () -> Unit,
+    silentSubtitleMode: Boolean,
+    onToggleSilent: () -> Unit,
+    speed: Float,
+    onCycleSpeed: () -> Unit,
+    sttRunning: Boolean,
+    sttPercent: Int,
+    sttSegments: Int,
+    onOpenStt: () -> Unit,
+    onBackToWeb: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(WebLayoutPolicy.LOCAL_COMPACT_BAR_HEIGHT_DP.dp)
+            .background(Color(0x990B1226))
+            .padding(horizontal = 8.dp)
+            .horizontalScroll(rememberScrollState()),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp)
+    ) {
+        GlassSelectChip(
+            selected = subtitleEnabled,
+            onClick = onToggleSubtitle,
+            label = WebLayoutPolicy.localSubtitleToggleLabel(subtitleEnabled),
+            fontSize = 10,
+            height = 30.dp
+        )
+        GlassSelectChip(
+            selected = silentSubtitleMode,
+            onClick = onToggleSilent,
+            label = WebLayoutPolicy.localSilentToggleLabel(silentSubtitleMode),
+            fontSize = 10,
+            height = 30.dp
+        )
+        GlassSelectChip(
+            selected = false,
+            onClick = onCycleSpeed,
+            label = WebLayoutPolicy.localSpeedChipLabel(speed),
+            fontSize = 10,
+            height = 30.dp
+        )
+        GradientPillButton(
+            text = WebLayoutPolicy.localWebReturnChipLabel(),
+            onClick = onBackToWeb,
+            height = 30.dp,
+            fontSize = 10
+        )
+        if (sttRunning || sttSegments > 0) {
+            GlassSelectChip(
+                selected = sttRunning,
+                onClick = onOpenStt,
+                label = WebLayoutPolicy.localSttChipLabel(sttRunning, sttPercent, sttSegments),
+                fontSize = 10,
+                height = 30.dp
+            )
+        }
+    }
+}
 
 // ============================================================================
 // v0.8.7 앱 내 웹 풀사이즈·스크롤 개선용 초슬림 웹 바 컴포넌트

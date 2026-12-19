@@ -125,6 +125,10 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     private val _detectedMediaUrl = MutableStateFlow<String?>(null)
     val detectedMediaUrl: StateFlow<String?> = _detectedMediaUrl
 
+    // v0.8.8: playMediaInApp()/LOCAL 전환 시 영상이 바로 보이도록 STT 결과 패널·도구 펼침을 닫는 신호.
+    private val _videoRevealSignal = MutableStateFlow(0)
+    val videoRevealSignal: StateFlow<Int> = _videoRevealSignal
+
     // ===== 실시간 자막 트랙 (오버레이용) =====
     private val _subtitleTrack = MutableStateFlow<List<SubtitlePipeline.Segment>>(emptyList())
     val subtitleTrack: StateFlow<List<SubtitlePipeline.Segment>> = _subtitleTrack
@@ -573,6 +577,8 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         _videoUrl.value = target
         _mode.value = PlayerMode.LOCAL
         _detectedMediaUrl.value = null
+        // v0.8.8: STT 결과 패널/펼친 도구 카드를 닫아 ExoPlayerBox 영상이 바로 보이게 한다.
+        _videoRevealSignal.update { it + 1 }
         LogBus.log("VM", "앱 내 플레이어 재생: ${target.take(100)} (무음=$silent)")
         if (target.startsWith("http")) {
             runUrlSttStreaming(target)
@@ -794,7 +800,14 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         _outLevel.value = 0f
     }
 
-    fun setMode(m: PlayerMode) { _mode.value = m }
+    fun setMode(m: PlayerMode) {
+        val prev = _mode.value
+        _mode.value = m
+        // v0.8.8: LOCAL 로 전환하면 영상이 가려지지 않도록 패널/도구를 닫는다.
+        if (m == PlayerMode.LOCAL && prev != PlayerMode.LOCAL) {
+            _videoRevealSignal.update { it + 1 }
+        }
+    }
     fun setSpeed(s: Float) { _speed.value = s.coerceIn(0.25f, 4.0f) }
     fun updateSubtitle(cue: SubtitleCue) { _subtitle.value = cue }
     fun setVideoUrl(url: String) { _videoUrl.value = url }
