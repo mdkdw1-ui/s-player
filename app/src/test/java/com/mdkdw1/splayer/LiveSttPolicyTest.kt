@@ -129,4 +129,39 @@ class LiveSttPolicyTest {
         assertTrue(LiveSttPolicy.shouldDropStale(0L, 12_001L, 12_000L))
         assertFalse(LiveSttPolicy.shouldDropStale(10_000L, 12_000L, 12_000L))
     }
+
+    // ===== v0.9.5: 실시간 VAD 청킹/자막 싱크 정책 =====
+
+    @Test
+    fun v095SyncPolicy_constants() {
+        assertEquals(20L, LiveSttPolicy.VAD_FRAME_MS)
+        assertEquals(220L, LiveSttPolicy.SILENCE_FLUSH_MS)
+        assertEquals(250L, LiveSttPolicy.OVERLAP_MS)
+        assertEquals(0.015f, LiveSttPolicy.SPEECH_RMS_THRESHOLD, 0f)
+        assertEquals(4, LiveSttPolicy.SYNC_QUEUE_CAPACITY)
+        assertEquals(4500L, LiveSttPolicy.SYNC_QUEUE_MAX_AGE_MS)
+        assertEquals(2800L, LiveSttPolicy.SYNC_BASE_MAX_CHUNK_MS)
+        assertEquals(6000L, LiveSttPolicy.SYNC_HARD_MAX_CHUNK_MS)
+        // 새 정책이 기존(5.5초/12초)보다 더 짧아 자막 지연을 줄인다
+        assertTrue(LiveSttPolicy.SYNC_BASE_MAX_CHUNK_MS < LiveSttPolicy.BASE_MAX_CHUNK_MS)
+        assertTrue(LiveSttPolicy.SILENCE_FLUSH_MS < 450L)
+        assertTrue(LiveSttPolicy.SYNC_QUEUE_MAX_AGE_MS < LiveSttPolicy.MAX_QUEUE_AGE_MS)
+    }
+
+    @Test
+    fun syncMaxChunkMs_scalesWithSpeedAndIsCapped() {
+        assertEquals(2800L, LiveSttPolicy.syncMaxChunkMs(1.0f))
+        assertEquals(3500L, LiveSttPolicy.syncMaxChunkMs(1.25f))
+        assertEquals(4200L, LiveSttPolicy.syncMaxChunkMs(1.5f))
+        assertEquals(5600L, LiveSttPolicy.syncMaxChunkMs(2.0f))
+        assertEquals(6000L, LiveSttPolicy.syncMaxChunkMs(2.5f))
+        assertEquals(6000L, LiveSttPolicy.syncMaxChunkMs(3.0f))
+        assertEquals(6000L, LiveSttPolicy.syncMaxChunkMs(4.0f))
+        // 4.0x 에서 6초 상한은 실제 영상 시간 약 1.5초 → 자막 지연 상한 유지
+        assertEquals(1500L, LiveSttPolicy.syncMaxChunkMs(4.0f) / 4)
+        // 범위 밖/NaN 클램프
+        assertEquals(2800L, LiveSttPolicy.syncMaxChunkMs(0.5f))
+        assertEquals(2800L, LiveSttPolicy.syncMaxChunkMs(Float.NaN))
+        assertEquals(6000L, LiveSttPolicy.syncMaxChunkMs(16.0f))
+    }
 }

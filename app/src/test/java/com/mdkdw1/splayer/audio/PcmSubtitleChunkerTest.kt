@@ -213,4 +213,159 @@ class PcmSubtitleChunkerTest {
         assertEquals("b", q3.poll())
         assertEquals("c", q3.poll())
     }
+
+    // ===== v0.9.5: VAD 기반 말 끊김 방지 (소프트 경계 · Silero 힌트 · 적응형 판정) =====
+
+    @Test
+    fun softBoundarySplit_cutsAtPauseInsteadOfMidWord_andCarriesRemainderWithoutLoss() {
+        val chunker = PcmSubtitleChunker()
+        // 1.4초 말 + 0.1초 쉼(180ms 미만이라 플러시 안 됨) + 1.0초 말 + 1.2초 말 = 3.7초
+        // 2.2초 최대 길이에 닿으면 직전의 0.1초 쉼(1.4~1.5초) 직후에서 자르고 나머지를 다음 청크로 이어 간다.
+        val first = tone(1400)
+        val pause = silence(100)
+        val rest = tone(2200)
+        val input = concat(first, pause, rest)
+        val chunks = chunker.feed(input)
+
+        assertEquals(2, chunks.size)
+        val c1 = chunks[0]
+        // 1.4초 말 + 0.1초 쉼 = 1.5초에서 잘림 (2.2초 지점의 말 중간을 자르지 않음)
+        assertEquals(1500L, c1.durationMs)
+        assertEquals(1400L, c1.speechMs)
+        assertEquals(0, c1.overlapSamples)
+        assertEquals(PcmSubtitlePolicy.msToSamples(1500, rate), c1.samples.size)
+        // 첫 청크는 원본의 0~1.5초와 정확히 같아야 한다
+        val firstLen = PcmSubtitlePolicy.msToSamples(1500, rate)
+        for (i in 0 until firstLen) assertEquals("c1[$i]", input[i], c1.samples[i], 0f)
+
+        val c2 = chunks[1]
+        // 다음 청크: 앞 청크 꼬리 250ms 오버랩 + 이어받은 카운트 2.2초 = 2.45초
+        assertEquals(PcmSubtitlePolicy.msToSamples(PcmSubtitlePolicy.OVERLAP_MS, rate), c2.overlapSamples)
+        assertEquals(2200L + PcmSubtitlePolicy.OVERLAP_MS, c2.durationMs)
+        assertEquals(2450L, c2.durationMs)
+        assertEquals(PcmSubtitlePolicy.msToSamples(2450, rate), c2.samples.size)
+        // 오버랩을 뺀 나머지는 원본의 1.5초~3.7초와 정확히 같아야 한다(샘플 손실/중복 없음)
+        val counted2 = PcmSubtitlePolicy.msToSamples(2200, rate)
+        assertEquals(counted2, c2.samples.size - c2.overlapSamples)
+        for (i in 0 until counted2) {
+            assertEquals("c2[$i]", input[firstLen + i], c2.samples[c2.overlapSamples + i], 0f)
+        }
+        // 오버랩 앞머리는 첫 청크 마지막 250ms 와 같다
+        for (i in 0 until c2.overlapSamples) {
+            assertEquals(c1.samples[c1.samples.size - c2.overlapSamples + i], c2.samples[i], 0f)
+        }
+    }
+
+    @Test
+    fun softBoundarySplit_prefersLatestPauseAfterMinChunk() {
+        val chunker = PcmSubtitleChunker()
+        // 1.0초 말 + 40ms 쉼 + 1.16초 말 → 최대 길이(2.2초) 시점에 최신 쉼(1.0~1.04초) 직후에서 자름
+        val input = concat(tone(1000), silence(40), tone(1160))
+        val chunks = chunker.feed(input)
+        assertEquals(1, chunks.size)
+        assertEquals(1040L, chunks[0].durationMs)
+        assertEquals(1000L, chunks[0].speechMs)
+        // 잘린 끝 40ms 는 묵음 프레임이다
+        val tailStart = chunks[0].samples.size - PcmSubtitlePolicy.msToSamples(40, rate)
+        for (i in tailStart until chunks[0].samples.size) assertEquals(0f, chunks[0].samples[i], 0f)
+        // 남은 말(1.16초)은 아직 최소 길이 미달이므로 청커가 이어서 쌓고 있다
+        assertTrue(chunker.isChunking)
+    }
+
+    @Test
+    fun continuousSpeechWithNoPause_stillCutsAtExactMax() {
+        val chunker = PcmSubtitleChunker()
+        val chunks = chunker.feed(tone(2300))
+        assertEquals(1, chunks.size)
+        assertEquals(PcmSubtitlePolicy.MAX_CHUNK_MS, chunks[0].durationMs)
+        assertEquals(
+            PcmSubtitlePolicy.msToSamples(PcmSubtitlePolicy.MAX_CHUNK_MS, rate),
+            chunks[0].samples.size
+        )
+    }
+
+    @Test
+    fun dynamicMaxChunkProvider_isRespected() {
+        val chunker = PcmSubtitleChunker(maxChunkMsProvider = { 1500L })
+        val chunks = chunker.feed(tone(5000))
+        assertTrue(chunks.size >= 3)
+        assertEquals(1500L, chunks[0].durationMs)
+        for (c in chunks) {
+            val countedMs = c.durationMs - PcmSubtitlePolicy.samplesToMs(c.overlapSamples, rate)
+            assertTrue("countedMs=$countedMs", countedMs in 1000L..1500L)
+        }
+    }
+
+    @Test
+    fun speechHintOverride_trueOnSilence_startsAndEmitsChunk() {
+        // Silero VAD 가 발화로 판단한 경우: 에너지가 0 인 묵음이어도 발화로 처리한다.
+        val alwaysSpeech = object : SpeechHint {
+            override fun onFrame(frame: FloatArray, length: Int, sampleRate: Int): Boolean = true
+            override fun reset() {}
+        }
+        val chunker = PcmSubtitleChunker(speechHint = alwaysSpeech)
+        val chunks = chunker.feed(FloatArray(PcmSubtitlePolicy.msToSamples(2300, rate)))
+        assertEquals(1, chunks.size)
+        assertEquals(PcmSubtitlePolicy.MAX_CHUNK_MS, chunks[0].durationMs)
+        assertEquals(PcmSubtitlePolicy.MAX_CHUNK_MS, chunks[0].speechMs)
+    }
+
+    @Test
+    fun speechHintOverride_falseOnTone_suppressesChunk() {
+        val neverSpeech = object : SpeechHint {
+            override fun onFrame(frame: FloatArray, length: Int, sampleRate: Int): Boolean = false
+            override fun reset() {}
+        }
+        val chunker = PcmSubtitleChunker(speechHint = neverSpeech)
+        val chunks = chunker.feed(tone(4000))
+        assertTrue(chunks.isEmpty())
+        assertFalse(chunker.isChunking)
+    }
+
+    @Test
+    fun speechHintNull_returningHint_fallsBackToEnergyVad() {
+        val noHint = object : SpeechHint {
+            override fun onFrame(frame: FloatArray, length: Int, sampleRate: Int): Boolean? = null
+            override fun reset() {}
+        }
+        val chunker = PcmSubtitleChunker(speechHint = noHint)
+        val chunks = chunker.feed(concat(tone(1200), silence(300)))
+        assertEquals(1, chunks.size)
+        assertEquals(1380L, chunks[0].durationMs)
+    }
+
+    @Test
+    fun reset_resetsSpeechHint() {
+        var resets = 0
+        val hint = object : SpeechHint {
+            override fun onFrame(frame: FloatArray, length: Int, sampleRate: Int): Boolean? = null
+            override fun reset() { resets++ }
+        }
+        val chunker = PcmSubtitleChunker(speechHint = hint)
+        chunker.feed(tone(500))
+        chunker.reset()
+        assertTrue(resets >= 1)
+    }
+
+    @Test
+    fun highZcrDigitalBuzz_isNotTreatedAsSpeech() {
+        val chunker = PcmSubtitleChunker()
+        // 교번 ±0.02 (RMS 0.02, ZCR 1.0) — 임계값을 살짝 넘지만 발화로 보지 않는다
+        val n = PcmSubtitlePolicy.msToSamples(3000, rate)
+        val buzz = FloatArray(n) { i -> if (i % 2 == 0) 0.02f else -0.02f }
+        val chunks = chunker.feed(buzz)
+        assertTrue(chunks.isEmpty())
+        assertFalse(chunker.isChunking)
+    }
+
+    @Test
+    fun policyConstants_v095VadValues() {
+        assertEquals(2.5f, PcmSubtitlePolicy.NOISE_FLOOR_RATIO, 0f)
+        assertEquals(0.55f, PcmSubtitlePolicy.HOLD_THRESHOLD_RATIO, 0f)
+        assertEquals(2, PcmSubtitlePolicy.HANGOVER_FRAMES)
+        assertEquals(0.85f, PcmSubtitlePolicy.ZCR_MAX_SPEECH, 0f)
+        assertEquals(0.03f, PcmSubtitlePolicy.MAX_ADAPTIVE_RMS_THRESHOLD, 0f)
+        assertEquals(0.5f, PcmSubtitlePolicy.SILERO_VAD_THRESHOLD, 0f)
+        assertEquals(512, PcmSubtitlePolicy.SILERO_WINDOW_SIZE)
+    }
 }

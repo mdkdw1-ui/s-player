@@ -2,6 +2,7 @@ package com.mdkdw1.splayer
 
 import com.mdkdw1.splayer.audio.PcmSubtitleChunker
 import com.mdkdw1.splayer.audio.PcmSubtitlePolicy
+import com.mdkdw1.splayer.audio.SpeechHint
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -63,7 +64,16 @@ class ExoPcmSubtitleEngine(
         Translator.translate(text, target, source)
     },
     private val delayFn: suspend (Long) -> Unit = { delay(it) },
-    private val clock: () -> Long = System::currentTimeMillis
+    private val clock: () -> Long = System::currentTimeMillis,
+    // ===== v0.9.5: SenseVoice 오프라인 STT + Silero VAD =====
+    /** SenseVoice 모델(+VAD)이 설치돼 사용 가능한지. */
+    private val senseVoiceInstalled: () -> Boolean = { false },
+    /** 오프라인 인식기 호출(16kHz 모노 샘플 → 결과). null 이면 오프라인 비활성. */
+    private val senseVoiceTranscribe: (suspend (samples16k: FloatArray, language: String) -> PcmSttResult)? = null,
+    /** AUTO(Groq 우선·자동 폴백) / OFFLINE(SenseVoice 우선). */
+    private val sttModeProvider: () -> SttEngineMode = { SttEngineMode.AUTO },
+    /** Silero VAD 등 외부 프레임 힌트 공급자(없으면 기본 적응형 VAD). */
+    private val vadHintFactory: (() -> SpeechHint?)? = null
 ) {
 
     companion object {
@@ -80,7 +90,9 @@ class ExoPcmSubtitleEngine(
     private class WorkChunk(
         val samples: FloatArray,
         val durationMs: Long,
-        val generation: Int
+        val generation: Int,
+        /** 청크가 완성된 순간의 재생 위치(ms) — 자막 타임라인 시작점 보정에 쓴다. */
+        val capturePositionMs: Long = 0L
     )
 
     /** 비동기 번역 루프로 넘기는 작업 단위. */
@@ -101,7 +113,12 @@ class ExoPcmSubtitleEngine(
         BoundedUtteranceQueue<TranslationJob>(TRANSLATION_QUEUE_CAPACITY, clock)
     private val translationWake = Channel<Unit>(Channel.CONFLATED)
     private val chunkLock = Any()
-    private val chunker = PcmSubtitleChunker()
+    private val speechHint: SpeechHint? = try {
+        vadHintFactory?.invoke()
+    } catch (_: Throwable) {
+        null
+    }
+    private val chunker = PcmSubtitleChunker(speechHint = speechHint)
 
     /** 자막 원문마다 부여하는 단조 증가 순서 번호 — 늦은 번역 결과를 가려내는 데 쓴다. */
     private val sequence = AtomicLong(0L)
@@ -198,8 +215,14 @@ class ExoPcmSubtitleEngine(
                 chunker.feed(samples, length)
             }
             if (chunks.isEmpty()) return
+            if (!isStillActive(gen)) return
+            val pos = try {
+                positionProvider().coerceAtLeast(0L)
+            } catch (_: Throwable) {
+                0L
+            }
             for (c in chunks) {
-                queue.offer(WorkChunk(c.samples, c.durationMs, gen))
+                queue.offer(WorkChunk(c.samples, c.durationMs, gen, pos))
             }
             try {
                 wake.trySend(Unit)
@@ -224,6 +247,12 @@ class ExoPcmSubtitleEngine(
         try {
             wake.close()
             translationWake.close()
+        } catch (_: Throwable) {
+        }
+        try {
+            synchronized(chunkLock) {
+                speechHint?.close()
+            }
         } catch (_: Throwable) {
         }
         scope.cancel()
@@ -275,48 +304,151 @@ class ExoPcmSubtitleEngine(
 
         val srcLang = sourceLangCode()
         val tgtLang = targetLangCode().ifBlank { "ko" }
-        val wavBytes = try {
+
+        val offlineAvailable = try {
+            senseVoiceInstalled() && senseVoiceTranscribe != null
+        } catch (_: Throwable) {
+            false
+        }
+        val offlineFn = if (offlineAvailable) senseVoiceTranscribe else null
+        val mode = try {
+            sttModeProvider()
+        } catch (_: Throwable) {
+            SttEngineMode.AUTO
+        }
+        val wavBytes: ByteArray by lazy {
             WavEncoder.encode(item.samples, PcmSubtitlePolicy.SAMPLE_RATE, PcmSubtitlePolicy.SAMPLE_RATE)
-        } catch (e: Exception) {
-            LogBus.log(TAG, "WAV 인코딩 실패: ${e.message}")
-            return
         }
 
         var seq = 0L
         sttBusy = true
+        val chunkStartedAt = clock()
         try {
-            status(gen, "transcribing", "인식 중...")
-            val stt = transcribeWithRetry(wavBytes, srcLang, gen)
-            if (!isStillActive(gen)) return
-
-            var original = (stt as? PcmSttResult.Success)?.text?.trim().orEmpty()
-            var detectedLang = (stt as? PcmSttResult.Success)?.language
+            var original = ""
+            var detectedLang: String? = null
             var usedLocalFallback = false
+            var usedOffline = false
+            var sttFailed = false
+            var engineLabel = "Groq"
 
-            if (original.length < 2 || isHallucination(original)) {
-                // Groq 실패(또는 무의미한 결과) → 로컬 Whisper 모델이 설치돼 있으면 오프라인 폴백
-                if (original.isEmpty() && localFallback != null) {
-                    status(gen, "transcribing", "로컬 Whisper 인식 중...")
-                    val local = try {
-                        localFallback.invoke(wavBytes, srcLang)
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Throwable) {
-                        LogBus.log(TAG, "로컬 폴백 예외: ${e.message}")
-                        null
-                    }?.trim().orEmpty()
-                    if (local.isNotEmpty()) {
-                        original = local
-                        detectedLang = null
-                        usedLocalFallback = true
+            if (SttRoutingPolicy.shouldUseOfflineFirst(mode, offlineFn != null)) {
+                // ① 사용자가 SenseVoice 오프라인 모드를 직접 고른 경우 — Groq 를 호출하지 않는다.
+                engineLabel = "SenseVoice"
+                status(gen, "transcribing", "SenseVoice 오프라인 인식 중...")
+                val r = callOffline(offlineFn!!, item.samples, srcLang)
+                if (!isStillActive(gen)) return
+                val sttElapsed = clock() - chunkStartedAt
+                when (r) {
+                    is PcmSttResult.Success -> {
+                        original = r.text.trim()
+                        detectedLang = r.language
+                        usedOffline = true
+                        lastError = ""
+                        LogBus.log(
+                            TAG,
+                            "청크 ${item.durationMs}ms | $engineLabel ${sttElapsed}ms | pos=${item.capturePositionMs}ms (오프라인 모드)"
+                        )
+                    }
+                    else -> {
+                        sttFailed = true
+                        lastError = SttRoutingPolicy.describeFailure(r)
+                        LogBus.log(TAG, "SenseVoice 실패(${lastError}) — 오프라인 모드라 Groq 로 넘기지 않음")
+                    }
+                }
+            } else {
+                if (SttRoutingPolicy.offlineModeWithoutModel(mode, offlineFn != null)) {
+                    LogBus.log(TAG, "오프라인 모드이지만 SenseVoice 모델 미설치 → Groq 사용")
+                }
+                val wav = try {
+                    wavBytes
+                } catch (e: Exception) {
+                    LogBus.log(TAG, "WAV 인코딩 실패: ${e.message}")
+                    return
+                }
+                status(gen, "transcribing", "인식 중...")
+                val groq = transcribeWithRetry(wav, srcLang, gen, abortForOffline = offlineFn != null)
+                if (!isStillActive(gen)) return
+                when (groq) {
+                    is PcmSttResult.Success -> {
+                        original = groq.text.trim()
+                        detectedLang = groq.language
+                        val sttElapsed = clock() - chunkStartedAt
+                        LogBus.log(
+                            TAG,
+                            "청크 ${item.durationMs}ms | Groq ${sttElapsed}ms | pos=${item.capturePositionMs}ms"
+                        )
+                    }
+                    else -> {
+                        sttFailed = true
+                        // ② Groq 한도 초과(429)·네트워크 오프라인 실패 등 → SenseVoice 모델이 있으면 자동 폴백
+                        if (SttRoutingPolicy.shouldFallbackToOffline(mode, offlineFn != null, groq)) {
+                            engineLabel = "SenseVoice"
+                            LogBus.log(
+                                TAG,
+                                "Groq ${SttRoutingPolicy.describeFailure(groq)} → SenseVoice 오프라인 자동 전환"
+                            )
+                            status(gen, "transcribing", "SenseVoice 자동 전환...")
+                            val r = callOffline(offlineFn!!, item.samples, srcLang)
+                            if (!isStillActive(gen)) return
+                            val sttElapsed = clock() - chunkStartedAt
+                            when (r) {
+                                is PcmSttResult.Success -> {
+                                    original = r.text.trim()
+                                    detectedLang = r.language
+                                    usedOffline = true
+                                    sttFailed = false
+                                    lastError = ""
+                                    LogBus.log(
+                                        TAG,
+                                        "청크 ${item.durationMs}ms | $engineLabel(자동 전환) ${sttElapsed}ms | pos=${item.capturePositionMs}ms"
+                                    )
+                                }
+                                else -> {
+                                    LogBus.log(TAG, "SenseVoice 자동 전환 실패: ${SttRoutingPolicy.describeFailure(r)}")
+                                }
+                            }
+                        }
                     }
                 }
             }
             if (!isStillActive(gen)) return
 
             if (original.length < 2 || isHallucination(original)) {
-                if (stt == null && original.isEmpty()) {
-                    // Groq 실패 & 로컬 폴백 없음 → 오류 상태를 남기고 다음 청크로 계속
+                // Groq 실패(또는 무의미한 결과) → 로컬 Whisper 모델이 설치돼 있으면 오프라인 폴백
+                if (original.isEmpty() && !usedOffline && localFallback != null) {
+                    status(gen, "transcribing", "로컬 Whisper 인식 중...")
+                    val wav = try {
+                        wavBytes
+                    } catch (e: Exception) {
+                        LogBus.log(TAG, "WAV 인코딩 실패: ${e.message}")
+                        null
+                    }
+                    val localRaw: String? = if (wav == null) {
+                        null
+                    } else {
+                        try {
+                            localFallback.invoke(wav, srcLang)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Throwable) {
+                            LogBus.log(TAG, "로컬 폴백 예외: ${e.message}")
+                            null
+                        }
+                    }
+                    val local = localRaw?.trim().orEmpty()
+                    if (local.isNotEmpty()) {
+                        original = local
+                        detectedLang = null
+                        usedLocalFallback = true
+                        engineLabel = "로컬 Whisper"
+                    }
+                }
+            }
+            if (!isStillActive(gen)) return
+
+            if (original.length < 2 || isHallucination(original)) {
+                if (sttFailed && original.isEmpty()) {
+                    // STT 실패 & 폴백 없음 → 오류 상태를 남기고 다음 청크로 계속
                     status(gen, "error", "음성 인식 실패 · 계속")
                 } else {
                     status(gen, "listening", "듣는 중...")
@@ -352,9 +484,10 @@ class ExoPcmSubtitleEngine(
             // 워커는 곧바로 다음 청크 STT 를 처리한다.
             status(gen, "translating", "번역 중...")
             val actualSource = SubtitleTextUtils.resolveSourceLang(srcLang, detectedLang)
-            val pos = positionProvider().coerceAtLeast(0L)
+            // v0.9.5: 자막 타임라인은 청크가 끝난 시점의 재생 위치에서 청크 길이를 빼 시작점을 추정한다.
+            val chunkStartMs = (item.capturePositionMs - item.durationMs).coerceAtLeast(0L)
             val dropped = translationQueue.offer(
-                TranslationJob(gen, seq, deduped, actualSource, tgtLang, pos, item.durationMs)
+                TranslationJob(gen, seq, deduped, actualSource, tgtLang, chunkStartMs, item.durationMs)
             )
             if (dropped > 0) {
                 LogBus.log(TAG, "번역 큐 포화 — 오래된 번역 ${dropped}건 생략")
@@ -369,6 +502,22 @@ class ExoPcmSubtitleEngine(
             if (seq != 0L && isStillActive(gen) && latestSeq.get() == seq && finalDeliveredSeq == seq) {
                 status(gen, "listening", "듣는 중...")
             }
+        }
+    }
+
+    /** v0.9.5: 주입된 SenseVoice 오프라인 인식기 호출(예외는 실패 결과로 변환). */
+    private suspend fun callOffline(
+        fn: suspend (samples16k: FloatArray, language: String) -> PcmSttResult,
+        samples: FloatArray,
+        srcLang: String
+    ): PcmSttResult {
+        return try {
+            fn(samples, srcLang)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            LogBus.log(TAG, "SenseVoice 예외: ${e.message ?: e.javaClass.simpleName}")
+            PcmSttResult.Fatal(500, e.message ?: "SenseVoice 오류")
         }
     }
 
@@ -421,7 +570,7 @@ class ExoPcmSubtitleEngine(
         }
 
         // 세그먼트(대본)에는 순서대로 모두 남긴다.
-        val endMs = job.positionMs + job.durationMs.coerceAtLeast(1000L)
+        val endMs = job.positionMs + job.durationMs.coerceAtLeast(200L)
         try {
             onSegment(SubtitlePipeline.Segment(job.positionMs, endMs, job.original, translated))
         } catch (_: Throwable) {
@@ -446,13 +595,19 @@ class ExoPcmSubtitleEngine(
      * Groq STT 호출 + 재시도. 429/408/5xx/네트워크 오류는 [LiveSttPolicy] 백오프로 재시도하고,
      * 400/401/403 등 재시도 무의미한 오류는 즉시 포기한다. 성공 시 결과, 최종 실패 시 null.
      */
-    private suspend fun transcribeWithRetry(wavBytes: ByteArray, language: String, gen: Int): PcmSttResult? {
+    private suspend fun transcribeWithRetry(
+        wavBytes: ByteArray,
+        language: String,
+        gen: Int,
+        abortForOffline: Boolean = false
+    ): PcmSttResult? {
         val apiKey = apiKeyProvider()
         if (apiKey.isBlank()) {
             lastError = "GROQ_API_KEY 미설정"
             LogBus.log(TAG, "GROQ_API_KEY 미설정")
-            return null
+            return PcmSttResult.Fatal(401, "GROQ_API_KEY 미설정")
         }
+        var lastResult: PcmSttResult? = null
         for (attempt in 0 until LiveSttPolicy.MAX_GROQ_ATTEMPTS) {
             if (!isStillActive(gen)) return null
             val result = try {
@@ -466,13 +621,14 @@ class ExoPcmSubtitleEngine(
             } catch (e: Exception) {
                 PcmSttResult.NetworkError(e.message ?: e.javaClass.simpleName)
             }
+            lastResult = result
 
             when (result) {
                 is PcmSttResult.Success -> return result
                 is PcmSttResult.Fatal -> {
                     lastError = "HTTP ${result.code}"
                     LogBus.log(TAG, "Groq 재시도 불가(HTTP ${result.code}): ${result.message.take(120)}")
-                    return null
+                    return result
                 }
                 is PcmSttResult.Retryable -> {
                     lastError = "HTTP ${result.code}"
@@ -480,6 +636,10 @@ class ExoPcmSubtitleEngine(
                         TAG,
                         "Groq 일시 오류 HTTP ${result.code} (시도 ${attempt + 1}/${LiveSttPolicy.MAX_GROQ_ATTEMPTS})"
                     )
+                    if (abortForOffline && SttRoutingPolicy.isImmediateOfflineFallback(result)) {
+                        LogBus.log(TAG, "Groq HTTP ${result.code} · SenseVoice 즉시 전환을 위해 재시도 생략")
+                        return result
+                    }
                     if (attempt < LiveSttPolicy.MAX_GROQ_ATTEMPTS - 1) {
                         val waitMs = LiveSttPolicy.retryDelayMs(attempt, result.retryAfterSec)
                         status(gen, "transcribing", "재시도 ${attempt + 1}...")
@@ -492,6 +652,10 @@ class ExoPcmSubtitleEngine(
                         TAG,
                         "Groq 네트워크 오류 (시도 ${attempt + 1}/${LiveSttPolicy.MAX_GROQ_ATTEMPTS}): ${result.message.take(120)}"
                     )
+                    if (abortForOffline && SttRoutingPolicy.isImmediateOfflineFallback(result)) {
+                        LogBus.log(TAG, "Groq 네트워크 오류 · SenseVoice 즉시 전환을 위해 재시도 생략")
+                        return result
+                    }
                     if (attempt < LiveSttPolicy.MAX_GROQ_ATTEMPTS - 1) {
                         val waitMs = LiveSttPolicy.retryDelayMs(attempt, null)
                         status(gen, "transcribing", "재시도 ${attempt + 1}...")
@@ -500,7 +664,7 @@ class ExoPcmSubtitleEngine(
                 }
             }
         }
-        return null
+        return lastResult
     }
 
     private fun transcribeOverHttp(wavBytes: ByteArray, language: String, apiKey: String): PcmSttResult {

@@ -1,6 +1,7 @@
 package com.mdkdw1.splayer
 
 import com.mdkdw1.splayer.audio.PcmSubtitlePolicy
+import com.mdkdw1.splayer.audio.SpeechHint
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
@@ -59,9 +60,16 @@ class ExoPcmSubtitleEngineTest {
         val responses: ArrayDeque<PcmSttResult> = ArrayDeque(),
         val srcLang: String = "en",
         val localFallback: (suspend (ByteArray, String) -> String?)? = null,
-        val customTranscribe: (suspend (ByteArray, String, String) -> PcmSttResult)? = null
+        val customTranscribe: (suspend (ByteArray, String, String) -> PcmSttResult)? = null,
+        // ===== v0.9.5: SenseVoice 오프라인/VAD 힌트 주입 =====
+        val senseVoiceInstalled: Boolean = false,
+        val senseVoiceTranscribe: (suspend (FloatArray, String) -> PcmSttResult)? = null,
+        val sttMode: SttEngineMode = SttEngineMode.AUTO,
+        val vadHintFactory: (() -> SpeechHint?)? = null,
+        val positionMs: Long = 12345L
     ) {
         val calls: MutableList<String> = Collections.synchronizedList(mutableListOf())
+        val offlineCalls: MutableList<String> = Collections.synchronizedList(mutableListOf())
         val delays: MutableList<Long> = Collections.synchronizedList(mutableListOf())
         val statuses: MutableList<Status> = Collections.synchronizedList(mutableListOf())
         val cues: MutableList<Cue> = Collections.synchronizedList(mutableListOf())
@@ -75,7 +83,7 @@ class ExoPcmSubtitleEngineTest {
             onSegment = { segments.add(it) },
             onLanguageDetected = {},
             localFallback = localFallback,
-            positionProvider = { 12345L },
+            positionProvider = { positionMs },
             apiKeyProvider = { "test-key" },
             groqTranscribe = { bytes, lang, key ->
                 calls.add(lang)
@@ -89,7 +97,17 @@ class ExoPcmSubtitleEngineTest {
                 }
             },
             translateFn = { text, _, _ -> "번역:$text" },
-            delayFn = { delays.add(it) }
+            delayFn = { delays.add(it) },
+            senseVoiceInstalled = { senseVoiceInstalled },
+            senseVoiceTranscribe = senseVoiceTranscribe?.let { fn ->
+                val wrapped: suspend (FloatArray, String) -> PcmSttResult = { samples, lang ->
+                    offlineCalls.add(lang)
+                    fn(samples, lang)
+                }
+                wrapped
+            },
+            sttModeProvider = { sttMode },
+            vadHintFactory = vadHintFactory
         )
     }
 
@@ -117,8 +135,9 @@ class ExoPcmSubtitleEngineTest {
         assertTrue(h.statuses.any { it.stage == "transcribing" })
         assertTrue(h.statuses.any { it.stage == "translating" })
         assertEquals(1, h.segments.size)
-        assertEquals(12345L, h.segments[0].startMs)
-        assertTrue(h.segments[0].endMs > 12345L)
+        // v0.9.5: 청크가 끝난 시점의 재생 위치(12345ms)에서 청크 길이(1.1초 말+180ms 묵음=1280ms)를 빼 시작점을 보정한다
+        assertEquals(11065L, h.segments[0].startMs)
+        assertEquals(12345L, h.segments[0].endMs)
         h.engine.close()
     }
 
@@ -388,5 +407,175 @@ class ExoPcmSubtitleEngineTest {
         assertEquals("Hello fallback", cue.translated)
         assertEquals(1, h.segments.size)
         failingEngine.close()
+    }
+
+    // ===== v0.9.5: SenseVoice 오프라인 + Groq 자동 폴백 + VAD 힌트 =====
+
+    @Test
+    fun offlineMode_usesSenseVoiceOnly_neverCallsGroq() {
+        val h = Harness(
+            senseVoiceInstalled = true,
+            senseVoiceTranscribe = { _, _ -> PcmSttResult.Success("안녕하세요", "ko") },
+            sttMode = SttEngineMode.OFFLINE
+        )
+        h.engine.setActive(true)
+        h.engine.pushSamples(chunkAudio())
+        assertTrue(awaitUntil { h.cues.any { it.isFinal } })
+        val finalCue = h.cues.first { it.isFinal }
+        assertEquals("안녕하세요", finalCue.original)
+        assertEquals("번역:안녕하세요", finalCue.translated)
+        assertEquals(1, h.offlineCalls.size)
+        assertTrue("오프라인 모드에서는 Groq 를 호출하지 않는다", h.calls.isEmpty())
+        assertTrue(h.statuses.any { it.message.contains("SenseVoice 오프라인") })
+        h.engine.close()
+    }
+
+    @Test
+    fun auto429_withSenseVoiceInstalled_fallsBackImmediatelyWithoutRetryDelay() {
+        val h = Harness(
+            responses = ArrayDeque(listOf(PcmSttResult.Retryable(429, 30L, "rate limited"))),
+            senseVoiceInstalled = true,
+            senseVoiceTranscribe = { _, _ -> PcmSttResult.Success("Offline text", "en") }
+        )
+        h.engine.setActive(true)
+        h.engine.pushSamples(chunkAudio())
+        assertTrue(awaitUntil { h.cues.any { it.isFinal } })
+        val cue = h.cues.first { it.isFinal }
+        assertEquals("Offline text", cue.original)
+        assertEquals("번역:Offline text", cue.translated)
+        assertEquals(1, h.calls.size)             // 재시도하지 않음
+        assertTrue(h.delays.isEmpty())            // Retry-After 대기 없이 즉시 전환
+        assertEquals(1, h.offlineCalls.size)
+        assertTrue(h.statuses.any { it.message.contains("SenseVoice 자동 전환") })
+        h.engine.close()
+    }
+
+    @Test
+    fun autoNetworkError_withSenseVoiceInstalled_fallsBackToSenseVoice() {
+        val h = Harness(
+            responses = ArrayDeque(listOf(PcmSttResult.NetworkError("offline"))),
+            senseVoiceInstalled = true,
+            senseVoiceTranscribe = { _, _ -> PcmSttResult.Success("Network offline result", "en") }
+        )
+        h.engine.setActive(true)
+        h.engine.pushSamples(chunkAudio())
+        assertTrue(awaitUntil { h.cues.any { it.isFinal } })
+        assertEquals("Network offline result", h.cues.first { it.isFinal }.original)
+        assertEquals(1, h.calls.size)
+        assertTrue(h.delays.isEmpty())
+        assertEquals(1, h.offlineCalls.size)
+        h.engine.close()
+    }
+
+    @Test
+    fun autoGroqSuccess_doesNotInvokeSenseVoice() {
+        val h = Harness(
+            responses = ArrayDeque(listOf(PcmSttResult.Success("Cloud text", "en"))),
+            senseVoiceInstalled = true,
+            senseVoiceTranscribe = { _, _ -> PcmSttResult.Success("should not be used", "en") }
+        )
+        h.engine.setActive(true)
+        h.engine.pushSamples(chunkAudio())
+        assertTrue(awaitUntil { h.cues.any { it.isFinal } })
+        assertEquals("Cloud text", h.cues.first { it.isFinal }.original)
+        assertTrue(h.offlineCalls.isEmpty())
+        h.engine.close()
+    }
+
+    @Test
+    fun offlineModeWithoutModel_fallsBackToGroq() {
+        val h = Harness(
+            responses = ArrayDeque(listOf(PcmSttResult.Success("Groq still works", "en"))),
+            senseVoiceInstalled = false,
+            senseVoiceTranscribe = { _, _ -> PcmSttResult.Success("unused", "en") },
+            sttMode = SttEngineMode.OFFLINE
+        )
+        h.engine.setActive(true)
+        h.engine.pushSamples(chunkAudio())
+        assertTrue(awaitUntil { h.cues.any { it.isFinal } })
+        assertEquals("Groq still works", h.cues.first { it.isFinal }.original)
+        assertEquals(1, h.calls.size)
+        assertTrue(h.offlineCalls.isEmpty())
+        h.engine.close()
+    }
+
+    @Test
+    fun offlineEmptyResult_noCue_noLocalWhisper_staysListening() {
+        val localCalls = Collections.synchronizedList(mutableListOf<String>())
+        val h = Harness(
+            senseVoiceInstalled = true,
+            senseVoiceTranscribe = { _, _ -> PcmSttResult.Success("", null) },
+            sttMode = SttEngineMode.OFFLINE,
+            localFallback = { _, _ -> localCalls.add("called"); "should not run" }
+        )
+        h.engine.setActive(true)
+        h.engine.pushSamples(chunkAudio())
+        assertTrue(awaitUntil { h.offlineCalls.size == 1 })
+        Thread.sleep(250)
+        assertTrue(h.cues.isEmpty())
+        assertTrue("오프라인 결과가 비면 로컬 Whisper 폴백을 부르지 않는다", localCalls.isEmpty())
+        assertTrue(h.statuses.any { it.stage == "listening" })
+        assertTrue(h.calls.isEmpty())
+        h.engine.close()
+    }
+
+    @Test
+    fun offlineFailure_inOfflineMode_reportsError_andContinuesToNextChunk() {
+        var n = 0
+        val h = Harness(
+            senseVoiceInstalled = true,
+            senseVoiceTranscribe = { _, _ ->
+                synchronized(this) {
+                    n++
+                    if (n == 1) PcmSttResult.Fatal(500, "boom") else PcmSttResult.Success("Second offline", "en")
+                }
+            },
+            sttMode = SttEngineMode.OFFLINE
+        )
+        h.engine.setActive(true)
+        h.engine.pushSamples(chunkAudio())
+        assertTrue(awaitUntil { h.statuses.any { it.stage == "error" } })
+        assertTrue(h.cues.isEmpty())
+
+        h.engine.pushSamples(chunkAudio())
+        assertTrue(awaitUntil { h.cues.any { it.isFinal && it.original == "Second offline" } })
+        assertTrue(h.engine.isActive)
+        assertTrue(h.calls.isEmpty())
+        h.engine.close()
+    }
+
+    @Test
+    fun vadHintFactory_trueOnSilence_makesEngineEmitChunk() {
+        val alwaysSpeech = object : SpeechHint {
+            override fun onFrame(frame: FloatArray, length: Int, sampleRate: Int): Boolean = true
+            override fun reset() {}
+        }
+        val h = Harness(
+            responses = ArrayDeque(listOf(PcmSttResult.Success("heard from silence", "en"))),
+            vadHintFactory = { alwaysSpeech }
+        )
+        h.engine.setActive(true)
+        // 에너지 VAD 라면 무음으로 무시할 2.3초 묵음을 Silero 힌트가 발화로 판단 → 청크 전송
+        h.engine.pushSamples(silence(2300))
+        assertTrue(awaitUntil { h.cues.any { it.isFinal } })
+        assertEquals("heard from silence", h.cues.first { it.isFinal }.original)
+        assertEquals(1, h.calls.size)
+        h.engine.close()
+    }
+
+    @Test
+    fun segmentTimeline_usesCapturePositionMinusChunkDuration() {
+        val h = Harness(
+            responses = ArrayDeque(listOf(PcmSttResult.Success("Timeline check", "en"))),
+            positionMs = 20_000L
+        )
+        h.engine.setActive(true)
+        h.engine.pushSamples(chunkAudio())
+        assertTrue(awaitUntil { h.cues.any { it.isFinal } })
+        assertEquals(1, h.segments.size)
+        // chunkAudio() = 1.1초 말 + 180ms 묵음 플러시 = 1280ms 청크
+        assertEquals(20_000L - 1280L, h.segments[0].startMs)
+        assertEquals(20_000L, h.segments[0].endMs)
+        h.engine.close()
     }
 }

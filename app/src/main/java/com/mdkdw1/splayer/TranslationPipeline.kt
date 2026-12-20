@@ -1,25 +1,38 @@
 package com.mdkdw1.splayer
 
 import android.content.Context
+import com.mdkdw1.splayer.audio.SpeechHint
 
 /**
  * 기존 스텁 TranslationPipeline.kt 의 완성형 교체본.
  * AudioCaptureService.onSamples -> LiveSttEngine -> 인앱 SubtitleCue + FloatingSubtitleService
  *
- * 실시간 캡처(Groq Whisper)는 Vosk 모델과 무관하게 동작하며,
+ * 실시간 캡처(Groq Whisper / v0.9.5 SenseVoice 오프라인)는 Vosk 모델과 무관하게 동작하며,
  * 입력 언어는 [sourceLangProvider] 로 매 발화마다 최신 선택값(자동/영/중/일)을 읽는다.
+ *
+ * v0.9.5: SenseVoice 오프라인 엔진·Silero VAD 힌트·자막 대본(onSegment) 콜백을 전달한다.
  */
 class TranslationPipeline(
     context: Context,
     private val language: SttLanguage,
     private val targetLang: String = "ko",
     private val sourceLangProvider: () -> String = { language.code },
+    private val senseVoiceInstalled: () -> Boolean = { false },
+    private val senseVoiceTranscribe: (suspend (samples16k: FloatArray, language: String) -> PcmSttResult)? = null,
+    private val sttModeProvider: () -> SttEngineMode = { SttEngineMode.AUTO },
+    private val vadHintFactory: (() -> SpeechHint?)? = null,
+    private val onSegment: (original: String, translated: String) -> Unit = { _, _ -> },
     private val onResult: (original: String, translated: String, isFinal: Boolean) -> Unit
 ) {
     private val engine = LiveSttEngine(
         sourceLangCode = sourceLangProvider,
         targetLangCode = { targetLang },
-        onResult = onResult
+        onResult = onResult,
+        senseVoiceInstalled = senseVoiceInstalled,
+        senseVoiceTranscribe = senseVoiceTranscribe,
+        sttModeProvider = sttModeProvider,
+        vadHintFactory = vadHintFactory,
+        onSegment = onSegment
     )
 
     init {

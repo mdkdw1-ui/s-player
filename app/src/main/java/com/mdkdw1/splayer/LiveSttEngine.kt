@@ -1,6 +1,10 @@
 package com.mdkdw1.splayer
 
 import com.mdkdw1.splayer.audio.LowVolumeAgc
+import com.mdkdw1.splayer.audio.PcmSubtitleChunker
+import com.mdkdw1.splayer.audio.PcmSubtitlePolicy
+import com.mdkdw1.splayer.audio.Resampler
+import com.mdkdw1.splayer.audio.SpeechHint
 import com.mdkdw1.splayer.audio.TimeStretcher
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -19,6 +23,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlin.math.sqrt
 
@@ -26,43 +31,48 @@ import kotlin.math.sqrt
  * 실시간 시스템 오디오(AudioPlaybackCapture) 전용 VAD + 슬라이딩 청크 STT/번역 엔진.
  *
  * 기존 AudioCaptureService 의 FloatArray(48kHz)를 받아:
- * 1) 저볼륨 자동 게인([LowVolumeAgc]) → 실시간 RMS 기반 VAD 로 말 시작/끝(무음 450ms) 감지
- * 2) 문장 단위(최소 0.9초 ~ 최대 배속별 5.5~9초)로 16kHz PCM WAV 인코딩
- * 3) Groq whisper-large-v3-turbo 로 저지연 STT (429/5xx/네트워크 일시 오류는 백오프 재시도)
- * 4) TexTraTranslator -> GoogleTranslator 자동 폴백 번역
+ * 1) 저볼륨 자동 게인([LowVolumeAgc]) → 실시간 [TimeStretcher] 로 1.0x 타임라인 복원
+ * 2) 16kHz 로 리샘플 후 [PcmSubtitleChunker] 로 문장 단위 청킹
+ *    (v0.9.5: 적응형 에너지/ZCR VAD · Silero VAD 힌트 · 220ms 묵음 플러시 · 250ms 오버랩/프리롤 ·
+ *     최소 0.9초 ~ 실시간 최대 2.8~6초 · 묵음 경계 소프트 분할)
+ * 3) Groq whisper-large-v3-turbo (기본) 또는 SenseVoice 오프라인(모델 설치 시)
+ *    - AUTO: Groq 429/네트워크 오류 시 SenseVoice 모델이 있으면 즉시 자동 폴백
+ *    - OFFLINE: SenseVoice 우선(사용자가 직접 선택)
+ *    - 429/5xx/네트워크 일시 오류는 [LiveSttPolicy] 백오프로 재시도
+ * 4) 원문은 STT 직후 즉시 표시하고, 번역(TexTra → Google 폴백)은 별도 루프로 비동기 처리해
+ *    다음 발화 STT 가 번역을 기다리지 않게 했다(늦은 번역은 최신 자막을 덮어쓰지 않음).
  * 5) 인앱 SubtitleCue + FloatingSubtitleService 동시 전송
- *
- * 외부 브라우저/앱 배속 재생 보정:
- * - 캡처 직후(VAD 진입 전) [TimeStretcher] 를 통과시켜 1.25x~4.0x 입력을
- *   피치 유지한 채 1.0x 타임라인으로 실시간 스트레치한다.
- * - 배속 값은 [SpeedCorrection.current] 를 따르며(플로팅 창 버튼/화면 카드에서 즉시 변경),
- *   1.0x 이면 스트레처는 바이패스된다.
  *
  * 무중단 연속 동작(v0.8.3):
  * - 소리가 멈췄다가 다시 나와도(광고/무음/다음 영상) 루프는 종료되지 않고 계속 대기·자동 재개된다.
- * - 발화 큐는 [BoundedUtteranceQueue] 로 상한을 두어(가득 차면 오래된 것부터 스킵, 대기 12초 초과 스킵)
+ * - 발화 큐는 [BoundedUtteranceQueue] 로 상한을 두어(가득 차면 오래된 것부터 스킵, 대기 4.5초 초과 스킵)
  *   고배속에서도 자막이 영상보다 수십 초 뒤처지지 않는다.
  * - Groq/번역/콜백 예외가 나도 엔진은 멈추지 않고 다음 발화로 이어진다.
  */
 class LiveSttEngine(
     private val sourceLangCode: () -> String,
     private val targetLangCode: () -> String,
-    private val onResult: (original: String, translated: String, isFinal: Boolean) -> Unit
+    private val onResult: (original: String, translated: String, isFinal: Boolean) -> Unit,
+    // ===== v0.9.5: SenseVoice 오프라인 + Silero VAD =====
+    private val senseVoiceInstalled: () -> Boolean = { false },
+    private val senseVoiceTranscribe: (suspend (samples16k: FloatArray, language: String) -> PcmSttResult)? = null,
+    private val sttModeProvider: () -> SttEngineMode = { SttEngineMode.AUTO },
+    private val vadHintFactory: (() -> SpeechHint?)? = null,
+    private val onSegment: (original: String, translated: String) -> Unit = { _, _ -> }
 ) {
     companion object {
         private const val TAG = "LiveSttEngine"
         private const val GROQ_ENDPOINT = "https://api.groq.com/openai/v1/audio/transcriptions"
         private const val MODEL = "whisper-large-v3-turbo"
 
-        // VAD 파라미터
-        private const val SPEECH_RMS_THRESHOLD = 0.015f
-        private const val SILENCE_FLUSH_MS = 450L
-
         /** 이만큼(1.0x 타임라인) 소리가 없으면 플로팅 창에 "소리 대기 중..." 을 조용히 표시한다. */
         private const val IDLE_WAIT_MS = 2500L
 
         /** 대기 상태 폴링 간격(큐가 비었을 때 깨어 있는 주기). */
         private const val IDLE_POLL_MS = 200L
+
+        /** 번역 대기 큐 용량(넘치면 가장 오래된 번역 작업을 버린다). */
+        private const val TRANSLATION_QUEUE_CAPACITY = 2
     }
 
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
@@ -75,17 +85,48 @@ class LiveSttEngine(
             .build()
     }
 
-    private data class Utterance(val samples: FloatArray, val sampleRate: Int)
-    private data class GroqResult(val text: String, val language: String?)
+    private data class Utterance(val samples: FloatArray, val sampleRate: Int, val generation: Int)
+
+    private data class TranslationJob(
+        val generation: Int,
+        val seq: Long,
+        val original: String,
+        val actualSource: String,
+        val targetLang: String
+    )
 
     // 고배속에서 밀린 발화는 오래된 것부터 버리고, 최대 대기 시간을 넘긴 발화는 건너뛴다.
-    private val utteranceQueue = BoundedUtteranceQueue<Utterance>(LiveSttPolicy.QUEUE_CAPACITY)
+    private val utteranceQueue = BoundedUtteranceQueue<Utterance>(LiveSttPolicy.SYNC_QUEUE_CAPACITY)
     private val wake = Channel<Unit>(Channel.CONFLATED)
+    private val translationQueue = BoundedUtteranceQueue<TranslationJob>(TRANSLATION_QUEUE_CAPACITY)
+    private val translationWake = Channel<Unit>(Channel.CONFLATED)
     private val closed = AtomicBoolean(false)
+
+    /** 자막 원문마다 부여하는 단조 증가 순서 번호 — 늦은 번역 결과를 가려내는 데 쓴다. */
+    private val sequence = AtomicLong(0L)
+    private val latestSeq = AtomicLong(0L)
 
     // 오디오 캡처 직후(VAD 전) 저볼륨 증폭 + 1.0x 타임라인으로 되돌리는 스트리밍 타임 스트레처
     private val agc = LowVolumeAgc()
     private val stretcher = TimeStretcher()
+
+    private val speechHint: SpeechHint? = try {
+        vadHintFactory?.invoke()
+    } catch (_: Throwable) {
+        null
+    }
+
+    private val chunker = PcmSubtitleChunker(
+        sampleRate = PcmSubtitlePolicy.SAMPLE_RATE,
+        minChunkMs = LiveSttPolicy.MIN_CHUNK_MS,
+        maxChunkMs = LiveSttPolicy.SYNC_BASE_MAX_CHUNK_MS,
+        silenceFlushMs = LiveSttPolicy.SILENCE_FLUSH_MS,
+        overlapMs = LiveSttPolicy.OVERLAP_MS,
+        frameMs = LiveSttPolicy.VAD_FRAME_MS,
+        speechRmsThreshold = LiveSttPolicy.SPEECH_RMS_THRESHOLD,
+        speechHint = speechHint,
+        maxChunkMsProvider = { LiveSttPolicy.syncMaxChunkMs(stretcher.currentSpeed) }
+    )
 
     /** 배속 보정 값 즉시 적용 (TimeStretcher). 1.0x 이면 바이패스. */
     fun setSpeedCorrection(speed: Float) {
@@ -112,44 +153,26 @@ class LiveSttEngine(
     }
 
     private val bufferLock = Any()
-    private val sampleBuffer = ArrayList<Float>(48000 * 10)
-    private var currentSampleRate = 48000
-    private var speechDetectedInChunk = false
-    private var silenceAccumMs = 0L
-    private var chunkAccumMs = 0L
+    private var resampler: Resampler? = null
+    private var resamplerInputRate = 0
+    private var pcm16Buf = FloatArray(4096)
     private var noSpeechMs = 0L
+
+    @Volatile
+    private var generation = 0
 
     @Volatile
     private var idleWaiting = false
 
     init {
-        scope.launch {
-            while (!closed.get()) {
-                val item = utteranceQueue.takeNext(LiveSttPolicy.MAX_QUEUE_AGE_MS)
-                if (item == null) {
-                    // 큐가 비면 신호/타임아웃을 기다렸다가 다시 확인한다(사용자가 중지할 때까지 계속).
-                    withTimeoutOrNull(IDLE_POLL_MS) {
-                        try {
-                            wake.receive()
-                        } catch (_: Exception) {
-                        }
-                    }
-                    continue
-                }
-                try {
-                    processUtterance(item)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Throwable) {
-                    // 어떤 예외가 나도 소비 루프는 죽지 않고 다음 발화로 계속 이어진다.
-                    LogBus.log(TAG, "발화 처리 예외(엔진 계속): ${e.message}")
-                }
-            }
-        }
+        scope.launch { utteranceLoop() }
+        scope.launch { translationLoop() }
     }
 
+    private fun isCurrentGen(gen: Int): Boolean = !closed.get() && gen == generation
+
     fun pushSamples(samples: FloatArray, sampleRate: Int) {
-        if (samples.isEmpty()) return
+        if (samples.isEmpty() || closed.get()) return
         try {
             // 외부 배속 재생 보정: VAD/문장 분할 전에 저볼륨 증폭 → 1.0x 타임라인으로 스트레치.
             // (1.0x 이면 바이패스 — 입력 배열을 그대로 돌려받아 오버헤드 없음)
@@ -160,51 +183,45 @@ class LiveSttEngine(
 
             val rms = computeRms(processed)
             val durationMs = (processed.size * 1000L) / sampleRate.coerceAtLeast(1)
+            val speechNow = rms >= LiveSttPolicy.SPEECH_RMS_THRESHOLD
 
-            var toFlush: Utterance? = null
-            var speechNow = false
+            var chunks: List<PcmSubtitleChunker.Chunk> = emptyList()
+            var gen = 0
             synchronized(bufferLock) {
-                currentSampleRate = sampleRate
-
-                if (rms >= SPEECH_RMS_THRESHOLD) {
-                    speechDetectedInChunk = true
-                    silenceAccumMs = 0L
-                    noSpeechMs = 0L
-                    speechNow = true
-                } else {
-                    silenceAccumMs += durationMs
-                    noSpeechMs += durationMs
-                }
-
-                if (speechDetectedInChunk) {
-                    for (s in processed) sampleBuffer.add(s)
-                    chunkAccumMs += durationMs
-                }
-
-                // 고배속에서는 1.0x 환산 청크가 너무 길어지지 않게 배속별 상한을 쓴다.
-                val maxChunkMs = LiveSttPolicy.maxChunkMs(stretcher.currentSpeed)
-
-                val hitSilenceEnd = speechDetectedInChunk &&
-                    chunkAccumMs >= LiveSttPolicy.MIN_CHUNK_MS &&
-                    silenceAccumMs >= SILENCE_FLUSH_MS
-
-                val hitMaxLength = speechDetectedInChunk && chunkAccumMs >= maxChunkMs
-
-                if (hitSilenceEnd || hitMaxLength) {
-                    toFlush = Utterance(sampleBuffer.toFloatArray(), currentSampleRate)
-                    sampleBuffer.clear()
-                    speechDetectedInChunk = false
-                    silenceAccumMs = 0L
-                    chunkAccumMs = 0L
+                gen = generation
+                noSpeechMs = if (speechNow) 0L else noSpeechMs + durationMs
+                val res = ensureResampler(sampleRate)
+                val needed = res.estimateOutputSize(processed.size)
+                if (pcm16Buf.size < needed) pcm16Buf = FloatArray(needed)
+                val outN = res.processInto(processed, processed.size, pcm16Buf)
+                if (outN > 0) {
+                    // chunker 는 공급된 샘플을 내부 버퍼로 복사한다(호출 후 재사용 버퍼 변경 무해).
+                    chunks = chunker.feed(pcm16Buf, outN)
                 }
             }
 
             updateIdleState(speechNow)
-            toFlush?.let { enqueueUtterance(it) }
+            if (chunks.isNotEmpty()) {
+                val g = gen
+                for (c in chunks) {
+                    enqueueUtterance(Utterance(c.samples, PcmSubtitlePolicy.SAMPLE_RATE, g))
+                }
+            }
         } catch (e: Throwable) {
             // 캡처 스레드를 절대 죽이지 않는다.
             LogBus.log(TAG, "pushSamples 예외(무시하고 계속): ${e.message}")
         }
+    }
+
+    private fun ensureResampler(inputRate: Int): Resampler {
+        val rate = inputRate.coerceAtLeast(1)
+        val cur = resampler
+        if (cur != null && resamplerInputRate == rate) return cur
+        val fresh = Resampler(rate, PcmSubtitlePolicy.SAMPLE_RATE)
+        resampler = fresh
+        resamplerInputRate = rate
+        chunker.reset()
+        return fresh
     }
 
     private fun enqueueUtterance(u: Utterance) {
@@ -241,14 +258,16 @@ class LiveSttEngine(
     fun reset() {
         stretcher.reset()
         agc.reset()
-        utteranceQueue.clear()
         synchronized(bufferLock) {
-            sampleBuffer.clear()
-            speechDetectedInChunk = false
-            silenceAccumMs = 0L
-            chunkAccumMs = 0L
+            generation++
+            resampler?.reset()
+            chunker.reset()
             noSpeechMs = 0L
         }
+        utteranceQueue.clear()
+        translationQueue.clear()
+        sequence.set(0L)
+        latestSeq.set(0L)
         if (idleWaiting) {
             idleWaiting = false
             try {
@@ -263,36 +282,121 @@ class LiveSttEngine(
         reset()
         try {
             wake.close()
+            translationWake.close()
+        } catch (_: Throwable) {
+        }
+        try {
+            speechHint?.close()
         } catch (_: Throwable) {
         }
         scope.cancel()
     }
 
-    private suspend fun processUtterance(utterance: Utterance) {
-        val apiKey = BuildConfig.GROQ_API_KEY
-        if (apiKey.isBlank()) {
-            LogBus.log(TAG, "GROQ_API_KEY 미설정")
-            return
+    /** 발화 소비 루프 — STT 완료 즉시 원문을 표시하고 번역은 [translationQueue] 로 넘긴다. */
+    private suspend fun utteranceLoop() {
+        while (!closed.get()) {
+            val item = utteranceQueue.takeNext(LiveSttPolicy.SYNC_QUEUE_MAX_AGE_MS)
+            if (item == null) {
+                // 큐가 비면 신호/타임아웃을 기다렸다가 다시 확인한다(사용자가 중지할 때까지 계속).
+                withTimeoutOrNull(IDLE_POLL_MS) {
+                    try {
+                        wake.receive()
+                    } catch (_: Exception) {
+                    }
+                }
+                continue
+            }
+            try {
+                processUtterance(item)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                // 어떤 예외가 나도 소비 루프는 죽지 않고 다음 발화로 계속 이어진다.
+                LogBus.log(TAG, "발화 처리 예외(엔진 계속): ${e.message}")
+            }
         }
+    }
 
-        val wavBytes = try {
-            WavEncoder.encode(utterance.samples, utterance.sampleRate, 16000)
-        } catch (e: Exception) {
-            LogBus.log(TAG, "WAV 인코딩 실패: ${e.message}")
-            return
-        }
+    private suspend fun processUtterance(item: Utterance) {
+        val gen = item.generation
+        if (!isCurrentGen(gen)) return
 
         val srcLang = sourceLangCode()
         val tgtLang = targetLangCode()
+        val offlineAvailable = try {
+            senseVoiceInstalled() && senseVoiceTranscribe != null
+        } catch (_: Throwable) {
+            false
+        }
+        val offlineFn = if (offlineAvailable) senseVoiceTranscribe else null
+        val mode = try {
+            sttModeProvider()
+        } catch (_: Throwable) {
+            SttEngineMode.AUTO
+        }
 
-        // 1) Groq STT 호출 (429/5xx/네트워크 일시 오류는 백오프 재시도, 실패해도 다음 발화로 계속)
-        val groq = callGroqWhisper(wavBytes, srcLang, apiKey)
-        if (groq == null) {
-            LogBus.log(TAG, "Groq 실패 → 이 발화는 건너뛰고 다음 발화 계속")
+        var result: PcmSttResult? = null
+        var usedOffline = false
+        val startedAt = System.currentTimeMillis()
+
+        if (SttRoutingPolicy.shouldUseOfflineFirst(mode, offlineFn != null)) {
+            // ① 사용자가 SenseVoice 오프라인 모드를 직접 선택 — Groq 를 호출하지 않는다.
+            result = callOfflineSenseVoice(offlineFn!!, item.samples, srcLang)
+            usedOffline = result is PcmSttResult.Success
+        } else {
+            val apiKey = BuildConfig.GROQ_API_KEY
+            if (apiKey.isBlank() && offlineFn == null) {
+                LogBus.log(TAG, "GROQ_API_KEY 미설정")
+                return
+            }
+            val groq: PcmSttResult? = if (apiKey.isBlank()) {
+                LogBus.log(TAG, "GROQ_API_KEY 미설정 → SenseVoice 오프라인 전환")
+                null
+            } else {
+                val wavBytes = try {
+                    WavEncoder.encode(item.samples, item.sampleRate, 16000)
+                } catch (e: Exception) {
+                    LogBus.log(TAG, "WAV 인코딩 실패: ${e.message}")
+                    return
+                }
+                callGroqWhisper(wavBytes, srcLang, apiKey, abortForOffline = offlineFn != null)
+            }
+            when {
+                groq is PcmSttResult.Success -> result = groq
+                groq == null && offlineFn != null -> {
+                    // API 키 미설정 → 오프라인 모델 설치돼 있으면 자동 전환
+                    LogBus.log(TAG, "Groq 사용 불가 → SenseVoice 오프라인 자동 전환")
+                    result = callOfflineSenseVoice(offlineFn, item.samples, srcLang)
+                    usedOffline = result is PcmSttResult.Success
+                }
+                groq != null && SttRoutingPolicy.shouldFallbackToOffline(mode, offlineFn != null, groq) -> {
+                    // ② Groq 429(한도 초과)·네트워크 오프라인 등 → SenseVoice 자동 폴백
+                    LogBus.log(TAG, "Groq ${SttRoutingPolicy.describeFailure(groq)} → SenseVoice 오프라인 자동 전환")
+                    result = callOfflineSenseVoice(offlineFn!!, item.samples, srcLang)
+                    usedOffline = result is PcmSttResult.Success
+                }
+                else -> {
+                    LogBus.log(TAG, "Groq 실패(${SttRoutingPolicy.describeFailure(groq)}) → 이 발화는 건너뛰고 다음 발화 계속")
+                    return
+                }
+            }
+        }
+        if (!isCurrentGen(gen)) return
+
+        val stt = result
+        if (stt !is PcmSttResult.Success) {
+            LogBus.log(TAG, "STT 실패(${SttRoutingPolicy.describeFailure(stt)}) → 이 발화는 건너뛰고 다음 발화 계속")
             return
         }
-        val cleaned = groq.text.trim()
-        if (isHallucination(cleaned)) return
+        val cleaned = (if (usedOffline) SenseVoiceTextUtils.sanitize(stt.text) else stt.text).trim()
+        if (cleaned.length < 2 || isHallucination(cleaned)) return
+
+        val elapsed = System.currentTimeMillis() - startedAt
+        val durMs = item.samples.size * 1000L / item.sampleRate.coerceAtLeast(1)
+        LogBus.log(TAG, "발화 ${durMs}ms | ${if (usedOffline) "SenseVoice" else "Groq"} ${elapsed}ms")
+
+        val seq = sequence.incrementAndGet()
+        latestSeq.set(seq)
 
         // 원문 즉시 표시 (isFinal = false)
         safeOnResult(cleaned, "", false)
@@ -303,28 +407,86 @@ class LiveSttEngine(
             }
         }
 
-        // 2) 번역 (TexTra 우선 -> Google 폴백). 번역 실패 시 원문 유지.
-        val actualSource = SubtitleTextUtils.resolveSourceLang(srcLang, groq.language)
-        val translated = if (actualSource != "auto" && actualSource == tgtLang) {
-            cleaned
+        // 번역(TexTra 우선 → Google 폴백)은 별도 루프로 넘기고 워커는 곧바로 다음 발화 STT 로 간다.
+        val actualSource = SubtitleTextUtils.resolveSourceLang(srcLang, stt.language)
+        val dropped = translationQueue.offer(TranslationJob(gen, seq, cleaned, actualSource, tgtLang))
+        if (dropped > 0) {
+            LogBus.log(TAG, "번역 큐 포화 — 오래된 번역 ${dropped}건 생략")
+        }
+        try {
+            translationWake.trySend(Unit)
+        } catch (_: Throwable) {
+        }
+    }
+
+    private suspend fun callOfflineSenseVoice(
+        fn: suspend (samples16k: FloatArray, language: String) -> PcmSttResult,
+        samples: FloatArray,
+        srcLang: String
+    ): PcmSttResult {
+        return try {
+            fn(samples, srcLang)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            LogBus.log(TAG, "SenseVoice 예외: ${e.message ?: e.javaClass.simpleName}")
+            PcmSttResult.Fatal(500, e.message ?: "SenseVoice 오류")
+        }
+    }
+
+    /** 별도 번역 루프 — 발화 STT 워커와 독립적으로 번역만 순서대로 처리한다. */
+    private suspend fun translationLoop() {
+        while (!closed.get()) {
+            val job = translationQueue.takeNext(LiveSttPolicy.SYNC_QUEUE_MAX_AGE_MS)
+            if (job == null) {
+                withTimeoutOrNull(IDLE_POLL_MS) {
+                    try {
+                        translationWake.receive()
+                    } catch (_: Exception) {
+                    }
+                }
+                continue
+            }
+            try {
+                processTranslation(job)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                LogBus.log(TAG, "번역 처리 예외(엔진 계속): ${e.message}")
+            }
+        }
+    }
+
+    private suspend fun processTranslation(job: TranslationJob) {
+        if (!isCurrentGen(job.generation)) return
+        val translated = if (job.actualSource != "auto" && job.actualSource == job.targetLang) {
+            job.original
         } else {
             try {
-                Translator.translate(cleaned, tgtLang, actualSource).ifBlank { cleaned }
+                Translator.translate(job.original, job.targetLang, job.actualSource).ifBlank { job.original }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
                 LogBus.log(TAG, "번역 실패(원문 유지): ${e.message}")
-                cleaned
+                job.original
             }
         }
+        if (!isCurrentGen(job.generation)) return
 
-        // 3) 인앱 & 플로팅 자막 최종 갱신
-        safeOnResult(cleaned, translated, true)
-        if (FloatingSubtitleService.isRunning) {
-            try {
-                FloatingSubtitleService.updateCue(cleaned, translated, isFinal = true)
-            } catch (_: Throwable) {
+        // 이전 발화의 늦은 번역 결과는 최신 원문 자막을 덮어쓰지 않는다.
+        if (latestSeq.get() == job.seq) {
+            safeOnResult(job.original, translated, true)
+            if (FloatingSubtitleService.isRunning) {
+                try {
+                    FloatingSubtitleService.updateCue(job.original, translated, isFinal = true)
+                } catch (_: Throwable) {
+                }
             }
+        }
+        // 대본에는 늦게 끝난 번역도 순서대로 남긴다.
+        try {
+            onSegment(job.original, translated)
+        } catch (_: Throwable) {
         }
     }
 
@@ -335,7 +497,18 @@ class LiveSttEngine(
         }
     }
 
-    private suspend fun callGroqWhisper(wavBytes: ByteArray, language: String, apiKey: String): GroqResult? {
+    /**
+     * Groq STT 호출 + 재시도.
+     * - 429/408/5xx/네트워크 오류는 [LiveSttPolicy] 백오프로 재시도한다.
+     * - [abortForOffline] 가 true(SenseVoice 모델 설치됨)이고 429/네트워크 등 즉시 폴백 대상 오류이면
+     *   재시도 대기 없이 그 결과를 바로 돌려줘 호출부가 SenseVoice 로 전환하게 한다.
+     */
+    private suspend fun callGroqWhisper(
+        wavBytes: ByteArray,
+        language: String,
+        apiKey: String,
+        abortForOffline: Boolean
+    ): PcmSttResult {
         val bodyBuilder = MultipartBody.Builder()
             .setType(MultipartBody.FORM)
             .addFormDataPart(
@@ -358,9 +531,9 @@ class LiveSttEngine(
             .post(bodyBuilder.build())
             .build()
 
-        var retryAfterSec: Long? = null
+        var lastResult: PcmSttResult = PcmSttResult.NetworkError("시도 없음")
         for (attempt in 0 until LiveSttPolicy.MAX_GROQ_ATTEMPTS) {
-            var retryable = false
+            var retryAfterSec: Long? = null
             try {
                 httpClient.newCall(req).execute().use { resp ->
                     val body = resp.body?.string() ?: ""
@@ -369,14 +542,18 @@ class LiveSttEngine(
                             TAG,
                             "Groq HTTP ${resp.code} (시도 ${attempt + 1}/${LiveSttPolicy.MAX_GROQ_ATTEMPTS}): ${body.take(120)}"
                         )
-                        retryable = LiveSttPolicy.isRetryableHttp(resp.code)
                         retryAfterSec = LiveSttPolicy.parseRetryAfterSeconds(resp.header("Retry-After"))
+                        lastResult = if (LiveSttPolicy.isRetryableHttp(resp.code)) {
+                            PcmSttResult.Retryable(resp.code, retryAfterSec, body.take(160))
+                        } else {
+                            PcmSttResult.Fatal(resp.code, body.take(160))
+                        }
                     } else {
                         val json = JSONObject(body)
                         val detected = if (json.has("language") && !json.isNull("language")) {
                             json.optString("language", "").takeIf { it.isNotBlank() }
                         } else null
-                        return GroqResult(json.optString("text", ""), detected)
+                        return PcmSttResult.Success(json.optString("text", ""), detected)
                     }
                 }
             } catch (e: CancellationException) {
@@ -386,17 +563,21 @@ class LiveSttEngine(
                     TAG,
                     "Groq 예외 (시도 ${attempt + 1}/${LiveSttPolicy.MAX_GROQ_ATTEMPTS}): ${e.message}"
                 )
-                retryable = true
+                lastResult = PcmSttResult.NetworkError(e.message ?: e.javaClass.simpleName)
             }
 
-            if (!retryable) return null
+            if (lastResult !is PcmSttResult.Retryable && lastResult !is PcmSttResult.NetworkError) return lastResult
+            if (abortForOffline && SttRoutingPolicy.isImmediateOfflineFallback(lastResult)) {
+                LogBus.log(TAG, "Groq 일시 오류 · SenseVoice 즉시 전환을 위해 재시도 생략")
+                return lastResult
+            }
             if (attempt < LiveSttPolicy.MAX_GROQ_ATTEMPTS - 1) {
                 val waitMs = LiveSttPolicy.retryDelayMs(attempt, retryAfterSec)
                 LogBus.log(TAG, "Groq 일시 오류 → ${waitMs}ms 후 재시도")
                 delay(waitMs)
             }
         }
-        return null
+        return lastResult
     }
 
     private fun isHallucination(text: String): Boolean {

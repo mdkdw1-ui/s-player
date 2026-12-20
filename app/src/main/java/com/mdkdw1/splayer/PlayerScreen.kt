@@ -70,6 +70,7 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
     val outLevel by vm.outLevel.collectAsState()
     val logs by LogBus.lines.collectAsState()
     val whisperModel by vm.whisperModel.collectAsState()
+    val senseVoice by vm.senseVoice.collectAsState()
     val sttState by vm.sttState.collectAsState()
     val sourceLang by vm.sourceLang.collectAsState()
     val detectedLang by vm.detectedLang.collectAsState()
@@ -114,6 +115,7 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
     var webCanGoForward by remember { mutableStateOf(false) }
     var langMenuOpen by remember { mutableStateOf(false) }
     var whisperMenuOpen by remember { mutableStateOf(false) }
+    var senseVoiceDialogOpen by remember { mutableStateOf(false) }
     var logPanelOpen by remember { mutableStateOf(false) }
     var sttPanelOpen by remember { mutableStateOf(false) }
     var moreMenuOpen by remember { mutableStateOf(false) }
@@ -335,6 +337,19 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                         DropdownMenuItem(
                             text = { Text("Whisper: ${whisperModel.model.displayName}") },
                             onClick = { whisperMenuOpen = true; moreMenuOpen = false }
+                        )
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    "🎧 오프라인 STT: " + when {
+                                        senseVoice.verifying -> "검증 중"
+                                        senseVoice.downloading -> "다운로드 ${(senseVoice.progress * 100).toInt()}%"
+                                        senseVoice.installed -> "SenseVoice ✓"
+                                        else -> "모델 다운로드"
+                                    }
+                                )
+                            },
+                            onClick = { senseVoiceDialogOpen = true; moreMenuOpen = false }
                         )
                         DropdownMenuItem(
                             text = { Text("언어: ${modelStatus.language.displayName}") },
@@ -1046,6 +1061,21 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                     }
                 }
             }
+        }
+
+        // ===== v0.9.5: SenseVoice 오프라인 STT + Silero VAD 카드 (펼침 도구에서만) =====
+        if (WebLayoutPolicy.showExpandedControls(webMode, webToolsExpanded, sttPanelOpen)) {
+            SenseVoiceCard(
+                status = senseVoice,
+                onSelectAuto = { vm.setSttEngineMode(SttEngineMode.AUTO) },
+                onSelectOffline = { vm.setSttEngineMode(SttEngineMode.OFFLINE) },
+                onDownload = { vm.downloadSenseVoiceModel() },
+                onCancel = { vm.cancelSenseVoiceDownload() },
+                onVerify = { vm.verifySenseVoiceModel() },
+                onDelete = { vm.deleteSenseVoiceModel() },
+                onOpenDialog = { senseVoiceDialogOpen = true },
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)
+            )
         }
 
         // (v0.8.7) 미디어 스트림 감지 안내는 레이아웃을 밀지 않는 1줄 플로팅 캡슐 배너로 이동 (Box 내부)
@@ -1830,6 +1860,31 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                 TextButton(onClick = { cachePanelOpen = false }) {
                     Text("닫기")
                 }
+            }
+        )
+    }
+
+    // ===== v0.9.5: SenseVoice 오프라인 STT 다이얼로그 (모드 선택·모델 다운로드/검증/삭제) =====
+    if (senseVoiceDialogOpen) {
+        AlertDialog(
+            onDismissRequest = { senseVoiceDialogOpen = false },
+            title = { Text("🎧 오프라인 STT (SenseVoice + VAD)") },
+            text = {
+                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                    SenseVoicePanelContent(
+                        status = senseVoice,
+                        onSelectAuto = { vm.setSttEngineMode(SttEngineMode.AUTO) },
+                        onSelectOffline = { vm.setSttEngineMode(SttEngineMode.OFFLINE) },
+                        onDownload = { vm.downloadSenseVoiceModel() },
+                        onCancel = { vm.cancelSenseVoiceDownload() },
+                        onVerify = { vm.verifySenseVoiceModel() },
+                        onDelete = { vm.deleteSenseVoiceModel() },
+                        compact = false
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { senseVoiceDialogOpen = false }) { Text("닫기") }
             }
         )
     }

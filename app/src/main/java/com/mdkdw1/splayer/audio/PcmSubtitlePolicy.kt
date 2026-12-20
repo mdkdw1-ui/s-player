@@ -35,6 +35,30 @@ object PcmSubtitlePolicy {
     /** 이 RMS 이상이면 말소리로 판단. */
     const val SPEECH_RMS_THRESHOLD = 0.012f
 
+    // ===== v0.9.5: VAD 기반 말 끊김·자막 싱크 개선 =====
+
+    /** 적응형 VAD: 배경 노이즈 플로어의 이 배수 이상이면 발화 시작 후보. */
+    const val NOISE_FLOOR_RATIO = 2.5f
+
+    /** 적응형 VAD: 발화 유지(히스테리시스) 임계값 = 시작 임계값 × 이 비율. */
+    const val HOLD_THRESHOLD_RATIO = 0.55f
+
+    /** 잦아드는 말끝을 발화로 유지하는 최대 프레임 수(20ms × 2 = 40ms). */
+    const val HANGOVER_FRAMES = 2
+
+    /** ZCR 이 이보다 높은 고주파 디지털 잡음은 (임계값을 살짝 넘어도) 발화로 보지 않는다. */
+    const val ZCR_MAX_SPEECH = 0.85f
+
+    /** 노이즈가 아무리 커도 시작 임계값을 이 이상으로 올리지 않는다. */
+    const val MAX_ADAPTIVE_RMS_THRESHOLD = 0.03f
+
+    /** Silero VAD(sherpa-onnx) 설정값. */
+    const val SILERO_VAD_THRESHOLD = 0.5f
+    const val SILERO_MIN_SILENCE_SEC = 0.15f
+    const val SILERO_MIN_SPEECH_SEC = 0.10f
+    const val SILERO_MAX_SPEECH_SEC = 10.0f
+    const val SILERO_WINDOW_SIZE = 512
+
     /** 청크 안에 말소리가 이만큼도 없으면 전송하지 않는다(무음 환각 방지). */
     const val MIN_SPEECH_MS = 200L
 

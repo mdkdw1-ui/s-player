@@ -18,8 +18,8 @@ android {
         applicationId = "com.mdkdw1.splayer"
         minSdk = 24
         targetSdk = 34
-        versionCode = 22
-        versionName = "0.9.4"
+        versionCode = 23
+        versionName = "0.9.5"
 
         // Groq API 키 (GitHub Secret 에서 주입)
         buildConfigField(
@@ -103,6 +103,9 @@ android {
         resources.excludes += "META-INF/LICENSE*"
         resources.excludes += "META-INF/NOTICE*"
         jniLibs.useLegacyPackaging = true
+        // v0.9.5: sherpa-onnx AAR 은 x86/x86_64 도 포함하지만, 현재 abiFilters(arm64-v8a, armeabi-v7a)와
+        // 맞춰 APK 에는 두 ARM ABI 만 패키징한다(APK 용량 절감).
+        jniLibs.excludes += listOf("lib/x86/**", "lib/x86_64/**")
     }
 
     testOptions {
@@ -133,6 +136,11 @@ dependencies {
 
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+
+    // v0.9.5: sherpa-onnx (SenseVoice 오프라인 STT + Silero VAD) — k2-fsa/sherpa-onnx v2.0.4 공식 Android AAR (JitPack)
+    implementation("com.github.k2-fsa.sherpa-onnx:sherpa-onnx:v2.0.4")
+    // v0.9.5: SenseVoice tar.bz2(BZip2+Tar) 스트리밍 압축 해제
+    implementation("org.apache.commons:commons-compress:1.27.1")
 
     // NewPipe Extractor
     implementation("com.github.TeamNewPipe:NewPipeExtractor:v0.26.5")

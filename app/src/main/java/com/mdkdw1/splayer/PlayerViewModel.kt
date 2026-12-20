@@ -57,6 +57,24 @@ data class WhisperModelStatus(
     val error: String? = null
 )
 
+/** v0.9.5: SenseVoice 오프라인 STT + Silero VAD 모델 상태/UI 표시용. */
+data class SenseVoiceStatus(
+    val installed: Boolean = false,
+    val modelReady: Boolean = false,
+    val vadReady: Boolean = false,
+    val mode: SttEngineMode = SttEngineMode.AUTO,
+    val downloading: Boolean = false,
+    val verifying: Boolean = false,
+    val progress: Float = 0f,
+    val downloadedBytes: Long = 0L,
+    val totalBytes: Long = SenseVoiceModelSpec.TOTAL_DOWNLOAD_BYTES,
+    val stage: String = "",
+    val installedBytes: Long = 0L,
+    val partialBytes: Long = 0L,
+    val error: String? = null,
+    val verifyMessage: String? = null
+)
+
 class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
     // ===== 모드/재생 =====
@@ -100,6 +118,12 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _whisperModel = MutableStateFlow(WhisperModelStatus())
     val whisperModel: StateFlow<WhisperModelStatus> = _whisperModel
+
+    // v0.9.5: SenseVoice 오프라인 STT 모델/엔진 모드 상태
+    private val _senseVoice = MutableStateFlow(SenseVoiceStatus())
+    val senseVoice: StateFlow<SenseVoiceStatus> = _senseVoice
+
+    private var senseVoiceJob: Job? = null
 
     private val _sttState = MutableStateFlow(SttState())
     val sttState: StateFlow<SttState> = _sttState
@@ -266,6 +290,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         }
         refreshModelStatus()
         refreshWhisperStatus()
+        refreshSenseVoiceStatus()
         refreshModelFolder()
         refreshWebData()
         LogBus.log("VM", "init")
@@ -283,7 +308,20 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         AudioCaptureService.onLevel = { _outLevel.value = it }
 
         // v0.8.9: ExoPlayer 무음 자막 모드 실시간 PCM 자막 엔진 (볼륨 0 이어도 원본 PCM 수집)
-        pcmEngine = ExoPcmSubtitleEngine(
+        createPcmEngine()
+    }
+
+    /**
+     * v0.9.5: ExoPlayer PCM 실시간 자막 엔진 생성.
+     * SenseVoice 모델 설치/삭제 뒤에는 Silero VAD 힌트를 새로 연결하기 위해 엔진을 다시 만든다.
+     */
+    private fun createPcmEngine() {
+        val wasActive = pcmEngine?.isActive == true
+        try {
+            pcmEngine?.close()
+        } catch (_: Throwable) {
+        }
+        val engine = ExoPcmSubtitleEngine(
             sourceLangCode = { _sourceLang.value.code },
             targetLangCode = { "ko" },
             onStatus = { stage, message ->
@@ -297,8 +335,32 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             onSegment = { seg -> addSegment(seg) },
             onLanguageDetected = { lang -> _detectedLang.value = lang },
             localFallback = { wavBytes, lang -> localWhisperFallback(wavBytes, lang) },
-            positionProvider = { _playbackPositionMs.value }
+            positionProvider = { _playbackPositionMs.value },
+            // v0.9.5: SenseVoice 오프라인 자동 폴백 + Silero VAD 힌트
+            senseVoiceInstalled = { _senseVoice.value.installed },
+            senseVoiceTranscribe = { samples, lang ->
+                SenseVoiceRuntime.transcribe(getApplication(), samples, lang)
+            },
+            sttModeProvider = { _senseVoice.value.mode },
+            vadHintFactory = { SileroVadHint.createIfAvailable(getApplication()) }
         )
+        pcmEngine = engine
+        if (wasActive) {
+            try {
+                engine.setActive(true)
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    /** SenseVoice 모델 설치/삭제 후 VAD 힌트와 오프라인 인식기를 새로 연결한다. */
+    private fun refreshEnginesForSenseVoice() {
+        try {
+            createPcmEngine()
+            createPipeline(_modelStatus.value.language)
+        } catch (e: Throwable) {
+            LogBus.log("VM", "SenseVoice 엔진 재초기화 실패: ${e.message}")
+        }
     }
 
     // ============ v0.8.9 ExoPlayer PCM 실시간 자막 ============
@@ -403,6 +465,191 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                 if (ok) it.copy(downloading = false, installed = true, progress = 1f, error = null)
                 else it.copy(downloading = false, error = it.error ?: "다운로드 실패")
             }
+        }
+    }
+
+    // ============ v0.9.5 SenseVoice 오프라인 STT + Silero VAD ============
+    fun refreshSenseVoiceStatus() {
+        val app = getApplication<Application>()
+        val st = try {
+            SenseVoiceModelManager.state(app)
+        } catch (_: Throwable) {
+            SenseVoiceModelManager.ModelState()
+        }
+        val mode = try {
+            SenseVoicePrefs.getMode(app)
+        } catch (_: Throwable) {
+            SttEngineMode.AUTO
+        }
+        _senseVoice.update {
+            it.copy(
+                installed = st.installed,
+                modelReady = st.modelReady,
+                vadReady = st.vadReady,
+                mode = mode,
+                installedBytes = st.totalInstalledBytes,
+                partialBytes = st.partialBytes
+            )
+        }
+    }
+
+    fun setSttEngineMode(mode: SttEngineMode) {
+        val app = getApplication<Application>()
+        SenseVoicePrefs.setMode(app, mode)
+        val installed = _senseVoice.value.installed
+        _senseVoice.update {
+            it.copy(
+                mode = mode,
+                error = if (mode == SttEngineMode.OFFLINE && !installed)
+                    "SenseVoice 모델 미설치 — [오프라인 STT 모델 다운로드] 후 사용 가능 (지금은 Groq 로 동작)"
+                else null
+            )
+        }
+        LogBus.log("VM", "STT 엔진 모드: ${mode.displayName}")
+    }
+
+    /** 다운로드 시작/이어받기. 이미 설치돼 있으면 무결성 확인 후 완료 처리. */
+    fun downloadSenseVoiceModel() {
+        val app = getApplication<Application>()
+        if (_senseVoice.value.downloading) return
+        if (_senseVoice.value.installed && !_senseVoice.value.verifying) {
+            refreshSenseVoiceStatus()
+            return
+        }
+        _senseVoice.update {
+            it.copy(
+                downloading = true,
+                progress = 0f,
+                downloadedBytes = it.partialBytes,
+                stage = "다운로드 준비 중...",
+                error = null,
+                verifyMessage = null
+            )
+        }
+        senseVoiceJob = viewModelScope.launch {
+            try {
+                val result = SenseVoiceModelManager.download(app) { p ->
+                    _senseVoice.update {
+                        it.copy(
+                            progress = p.fraction.coerceIn(0f, 1f),
+                            downloadedBytes = p.downloadedBytes,
+                            totalBytes = p.totalBytes,
+                            stage = p.message
+                        )
+                    }
+                }
+                val st = SenseVoiceModelManager.state(app)
+                _senseVoice.update {
+                    when {
+                        result.success -> it.copy(
+                            downloading = false,
+                            progress = 1f,
+                            stage = "설치 완료",
+                            installed = st.installed,
+                            modelReady = st.modelReady,
+                            vadReady = st.vadReady,
+                            installedBytes = st.totalInstalledBytes,
+                            partialBytes = st.partialBytes,
+                            error = null
+                        )
+                        result.cancelled -> it.copy(
+                            downloading = false,
+                            stage = "다운로드 취소됨 · 다시 누르면 이어받기",
+                            partialBytes = st.partialBytes,
+                            error = null
+                        )
+                        else -> it.copy(
+                            downloading = false,
+                            stage = "",
+                            partialBytes = st.partialBytes,
+                            error = result.error ?: "다운로드 실패"
+                        )
+                    }
+                }
+                LogBus.log("VM", "SenseVoice 다운로드 결과: success=${result.success}, cancelled=${result.cancelled}, error=${result.error}")
+                if (result.success) refreshEnginesForSenseVoice()
+            } catch (e: CancellationException) {
+                refreshSenseVoiceStatus()
+                _senseVoice.update {
+                    it.copy(
+                        downloading = false,
+                        stage = "다운로드 취소됨 · 다시 누르면 이어받기",
+                        error = null
+                    )
+                }
+                LogBus.log("VM", "SenseVoice 다운로드 취소됨(이어받기 가능)")
+            } catch (e: Throwable) {
+                _senseVoice.update {
+                    it.copy(downloading = false, error = e.message ?: "다운로드 실패")
+                }
+                LogBus.log("VM", "SenseVoice 다운로드 예외: ${e.message}")
+            } finally {
+                senseVoiceJob = null
+            }
+        }
+    }
+
+    fun cancelSenseVoiceDownload() {
+        senseVoiceJob?.cancel()
+        senseVoiceJob = null
+        _senseVoice.update { it.copy(downloading = false, stage = "다운로드 취소됨 · 다시 누르면 이어받기") }
+        refreshSenseVoiceStatus()
+    }
+
+    fun verifySenseVoiceModel() {
+        val app = getApplication<Application>()
+        if (_senseVoice.value.verifying || _senseVoice.value.downloading) return
+        if (!_senseVoice.value.installed) {
+            _senseVoice.update { it.copy(verifyMessage = "설치된 SenseVoice 모델이 없습니다") }
+            return
+        }
+        _senseVoice.update { it.copy(verifying = true, stage = "무결성 검증 준비 중...", verifyMessage = null, error = null) }
+        senseVoiceJob = viewModelScope.launch {
+            try {
+                val res = SenseVoiceModelManager.verify(app) { p, msg ->
+                    _senseVoice.update { it.copy(progress = p.coerceIn(0f, 1f), stage = msg) }
+                }
+                _senseVoice.update {
+                    if (res.valid) it.copy(
+                        verifying = false,
+                        progress = 1f,
+                        stage = "",
+                        verifyMessage = "무결성 검증 통과 ✓ (SHA-256 일치)"
+                    ) else it.copy(
+                        verifying = false,
+                        stage = "",
+                        verifyMessage = "검증 실패: ${res.issues.joinToString(", ")} — [삭제] 후 다시 다운로드하세요"
+                    )
+                }
+                LogBus.log("VM", "SenseVoice 무결성 검증: valid=${res.valid}, issues=${res.issues}")
+            } catch (e: CancellationException) {
+                _senseVoice.update { it.copy(verifying = false) }
+                throw e
+            } catch (e: Throwable) {
+                _senseVoice.update { it.copy(verifying = false, verifyMessage = "검증 오류: ${e.message}") }
+            } finally {
+                senseVoiceJob = null
+            }
+        }
+    }
+
+    fun deleteSenseVoiceModel() {
+        val app = getApplication<Application>()
+        senseVoiceJob?.cancel()
+        senseVoiceJob = null
+        viewModelScope.launch {
+            try {
+                SenseVoiceModelManager.delete(app)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                LogBus.log("VM", "SenseVoice 삭제 예외: ${e.message}")
+            } finally {
+                _senseVoice.update { it.copy(downloading = false, verifying = false, progress = 0f, stage = "", verifyMessage = null, error = null) }
+                refreshSenseVoiceStatus()
+                refreshEnginesForSenseVoice()
+            }
+            LogBus.log("VM", "SenseVoice 모델 삭제 완료")
         }
     }
 
@@ -1190,11 +1437,17 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         pipeline = TranslationPipeline(
             context = getApplication(),
             language = lang,
-            sourceLangProvider = { _sourceLang.value.code }
+            sourceLangProvider = { _sourceLang.value.code },
+            // v0.9.5: 외부 브라우저/앱 실시간 자막에도 SenseVoice 오프라인·Silero VAD 적용
+            senseVoiceInstalled = { _senseVoice.value.installed },
+            senseVoiceTranscribe = { samples, src ->
+                SenseVoiceRuntime.transcribe(getApplication(), samples, src)
+            },
+            sttModeProvider = { _senseVoice.value.mode },
+            vadHintFactory = { SileroVadHint.createIfAvailable(getApplication()) },
+            onSegment = { original, translated -> recordPipelineTranscript(original, translated) }
         ) { original, translated, isFinal ->
             _subtitle.value = SubtitleCue(original, translated, isFinal)
-            // v0.9.3: 확정 문장을 대본 타임라인에도 기록
-            if (isFinal) recordPipelineTranscript(original, translated)
         }
         pipeline?.setSpeedCorrection(_speedCorrection.value)
     }
@@ -1335,8 +1588,15 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         SpeedCorrection.removeListener(speedListener)
         pipeline?.close()
         pipeline = null
+        senseVoiceJob?.cancel()
+        senseVoiceJob = null
         pcmEngine?.close()
         pcmEngine = null
+        // v0.9.5: SenseVoice 네이티브 인식기 메모리 해제
+        try {
+            SenseVoiceRuntime.release()
+        } catch (_: Throwable) {
+        }
         AudioCaptureService.onSamples = null
         AudioCaptureService.onRawLevel = null
         AudioCaptureService.onLevel = null
