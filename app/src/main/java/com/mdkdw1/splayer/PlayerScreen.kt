@@ -103,6 +103,9 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
     val transcriptEntries by vm.transcriptEntries.collectAsState()
     val pipEnabled by vm.pipEnabled.collectAsState()
     val backgroundAudioEnabled by vm.backgroundAudioEnabled.collectAsState()
+    // v0.9.5: 스트림 요청 컨텍스트(Referer/Origin/UA) · 내장 브라우저 광고 차단 ON/OFF
+    val streamRequestContext by vm.streamRequestContext.collectAsState()
+    val adBlockEnabled by vm.adBlockEnabled.collectAsState()
 
     // v0.8.9: 무음/로컬 모드에서 실시간 자막 파이프라인이 작동 중임을 보여주는 상태 배지 문구
     val liveStatusText = if (pcmLiveEnabled || liveCaption.active) {
@@ -350,6 +353,10 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                                 )
                             },
                             onClick = { senseVoiceDialogOpen = true; moreMenuOpen = false }
+                        )
+                        DropdownMenuItem(
+                            text = { Text(if (adBlockEnabled) "🛡️ 광고차단 ON (누르면 끄기)" else "🛡️ 광고차단 OFF (누르면 켜기)") },
+                            onClick = { vm.toggleAdBlock(); moreMenuOpen = false }
                         )
                         DropdownMenuItem(
                             text = { Text("언어: ${modelStatus.language.displayName}") },
@@ -745,6 +752,20 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                         size = 32.dp,
                         fontSize = 14
                     )
+                    // v0.9.5: 광고 차단 ON/OFF 원탭 토글
+                    SlimWebIconButton(
+                        label = "🛡️",
+                        contentDescription = if (adBlockEnabled) "광고 차단 끄기" else "광고 차단 켜기",
+                        onClick = {
+                            val next = !adBlockEnabled
+                            vm.setAdBlockEnabled(next)
+                            showToast("광고차단 ${if (next) "ON" else "OFF"}")
+                        },
+                        tint = if (adBlockEnabled) SPalette.LiveGreen else SPalette.TextTertiary,
+                        active = adBlockEnabled,
+                        size = 32.dp,
+                        fontSize = 12
+                    )
                     SlimWebIconButton(
                         label = if (externalLiveOn) "●" else "🎙️",
                         contentDescription = if (externalLiveOn) "이 화면 실시간 자막 중지" else "이 화면 실시간 자막",
@@ -1138,6 +1159,14 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                     fontSize = 11,
                     height = 30.dp
                 )
+                // v0.9.5: 광고 차단 ON/OFF 칩
+                GlassSelectChip(
+                    selected = adBlockEnabled,
+                    onClick = { vm.toggleAdBlock() },
+                    label = if (adBlockEnabled) "🛡️ 광고차단 ON" else "🛡️ 광고차단 OFF",
+                    fontSize = 11,
+                    height = 30.dp
+                )
                 GlassSelectChip(
                     selected = false,
                     onClick = {
@@ -1498,6 +1527,7 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                                 url = safeVideoUrl,
                                 speed = speed,
                                 audioUrl = safeAudioUrl,
+                                requestContext = streamRequestContext,
                                 subtitleFile = sttState.srtPath?.let { java.io.File(it) },
                                 subtitleSizeFraction = subtitleSize,
                                 subtitleEnabled = subtitleEnabled,
@@ -1547,7 +1577,8 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                         },
                         onLog = { vm.onJsLog(it) },
                         onWebViewReady = { webViewRef = it },
-                        onMediaUrl = { vm.onMediaUrlDetected(it) },
+                        onMediaUrl = { url, pageUrl, ua -> vm.onMediaUrlDetected(url, pageUrl, ua) },
+                        adBlockEnabled = adBlockEnabled,
                         onNavStateChanged = { canBack, canForward ->
                             webCanGoBack = canBack
                             webCanGoForward = canForward

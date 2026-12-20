@@ -32,6 +32,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -88,8 +89,10 @@ fun WebViewBox(
     onUrlChanged: (String) -> Unit,
     onLog: (String) -> Unit,
     onWebViewReady: (WebView) -> Unit,
-    /** 페이지가 요청/로딩한 미디어 스트림 URL(.m3u8 / .mp4 등)이 감지될 때 호출. */
-    onMediaUrl: (String) -> Unit = {},
+    /** 페이지가 요청/로딩한 미디어 스트림 URL(.m3u8 / .mp4 등)이 감지될 때 호출. (url, pageUrl, userAgent) */
+    onMediaUrl: (String, String?, String?) -> Unit = { _, _, _ -> },
+    /** v0.9.5: 내장 브라우저 광고 차단 ON/OFF (요청/리다이렉트/팝업 차단) */
+    adBlockEnabled: Boolean = true,
     /** 뒤로가기/앞으로가기 가능 여부가 바뀔 때 호출 (웹 탐색 바 버튼 상태용). */
     onNavStateChanged: (canGoBack: Boolean, canGoForward: Boolean) -> Unit = { _, _ -> },
     /** v0.9.3: 백그라운드 오디오 유지 옵션 — 웹 오디오가 포커스 상실·백그라운드에서도 계속 나오게 한다. */
@@ -98,6 +101,39 @@ fun WebViewBox(
 ) {
     val ctx = LocalContext.current
     val activity = remember(ctx) { ctx.findActivity() }
+
+    // v0.9.5: WebViewClient/ChromeClient 는 factory 에서 한 번만 만들어지므로
+    // 최신 광고차단 ON/OFF · 페이지 URL · User-Agent 는 State/AtomicReference 로 공유한다.
+    val adBlockEnabledState = rememberUpdatedState(adBlockEnabled)
+    val onMediaUrlState = rememberUpdatedState(onMediaUrl)
+    val onLogState = rememberUpdatedState(onLog)
+    val currentPageUrlRef = remember {
+        java.util.concurrent.atomic.AtomicReference<String?>(loadUrl.trim().takeIf { WebUrlUtils.isHttpUrl(it) })
+    }
+    val currentUserAgentRef = remember {
+        java.util.concurrent.atomic.AtomicReference<String?>(WebUrlUtils.userAgent(desktopUA))
+    }
+    val lastAdLogAtRef = remember { java.util.concurrent.atomic.AtomicLong(0L) }
+    val adBlockLogCountRef = remember { java.util.concurrent.atomic.AtomicInteger(0) }
+    val emitMediaUrl: (String) -> Unit = { u ->
+        try {
+            onMediaUrlState.value(u, currentPageUrlRef.get(), currentUserAgentRef.get())
+        } catch (_: Throwable) {
+        }
+    }
+    val logBlocked: (String, String) -> Unit = { kind, u ->
+        try {
+            val now = System.currentTimeMillis()
+            val last = lastAdLogAtRef.get()
+            if (now - last >= 1200L && lastAdLogAtRef.compareAndSet(last, now)) {
+                val n = adBlockLogCountRef.incrementAndGet()
+                if (n <= 5 || n % 10 == 0) {
+                    onLogState.value("🚫 ${kind} 차단(${n}): ${u.take(90)}")
+                }
+            }
+        } catch (_: Throwable) {
+        }
+    }
 
     var progress by remember { mutableIntStateOf(0) }
     var webView by remember { mutableStateOf<WebView?>(null) }
@@ -187,10 +223,27 @@ fun WebViewBox(
     LaunchedEffect(desktopUA, webView) {
         val wv = webView ?: return@LaunchedEffect
         val ua = WebUrlUtils.userAgent(desktopUA)
+        currentUserAgentRef.set(ua)
         if (wv.settings.userAgentString != ua) {
             wv.settings.userAgentString = ua
             onLog("UA 변경: ${if (desktopUA) "데스크톱" else "모바일"}")
             wv.reload()
+        }
+    }
+
+    // v0.9.5: 광고 차단 ON/OFF 변경 시 로그 (이후 요청부터 즉시 적용)
+    LaunchedEffect(adBlockEnabled, webView) {
+        val wv = webView ?: return@LaunchedEffect
+        onLog("광고 차단: ${if (adBlockEnabled) "ON" else "OFF"}")
+        if (adBlockEnabled) {
+            // 이미 열려 있는 missav 페이지라면 ON 전환 즉시 스크립트 차단을 적용한다.
+            val cur = currentPageUrlRef.get()
+            if (cur?.contains("missav") == true) {
+                try {
+                    wv.evaluateJavascript(AD_BLOCK_JS, null)
+                } catch (_: Throwable) {
+                }
+            }
         }
     }
 
@@ -286,6 +339,7 @@ fun WebViewBox(
 
                     // 모바일/데스크톱 Chrome UA (WebPrefs 데스크톱 모드 상태에 맞춰 초기화)
                     userAgentString = WebUrlUtils.userAgent(desktopUA)
+                    currentUserAgentRef.set(userAgentString)
                 }
 
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -347,6 +401,15 @@ fun WebViewBox(
                                     if (u.startsWith("about:") || u.startsWith("data:") || u.startsWith("blob:")) return
                                     val resolved = WebUrlUtils.resolveNavigationUrl(u) ?: return
                                     forwarded = true
+                                    // v0.9.5: 광고 차단 ON 이면 광고성 팝업/자동 외부 팝업은 열지 않는다
+                                    if (AdBlockPolicy.shouldBlockPopup(resolved, adBlockEnabledState.value, currentPageUrlRef.get(), isUserGesture)) {
+                                        logBlocked("광고 팝업", resolved)
+                                        parent.post {
+                                            try { (popup.parent as? ViewGroup)?.removeView(popup) } catch (_: Throwable) {}
+                                            try { popup.destroy() } catch (_: Throwable) {}
+                                        }
+                                        return
+                                    }
                                     onLog("새 창 링크 → 현재 WebView에서 열기: ${resolved.take(90)}")
                                     parent.post {
                                         try { parent.loadUrl(resolved) } catch (_: Throwable) {}
@@ -423,13 +486,16 @@ fun WebViewBox(
 
                     override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                         super.onPageStarted(view, url, favicon)
-                        url?.let { onUrlChanged(it) }
+                        url?.let {
+                            onUrlChanged(it)
+                            if (WebUrlUtils.isHttpUrl(it)) currentPageUrlRef.set(it)
+                        }
                         onLog("page started: $url")
                         pageGeneration++
                         reportNav(view)
 
-                        // ★ 광고 스크립트 사전 차단 (missav 등)
-                        if (url?.contains("missav") == true) {
+                        // ★ 광고 차단 ON 일 때만 missav 등 광고 스크립트 사전 차단 JS 주입
+                        if (adBlockEnabledState.value && url?.contains("missav") == true) {
                             view?.evaluateJavascript(AD_BLOCK_JS, null)
                         }
                     }
@@ -442,16 +508,33 @@ fun WebViewBox(
                         reportNav(view)
                     }
 
-                    // ★ 미디어 스트림 URL 감지 (.m3u8 / .mp4 등) — 요청 단계에서 포착
+                    // ★ 미디어 스트림 URL 감지 (.m3u8 / .mp4 등) — 요청 단계에서 포착 + 광고 차단 서브리소스 차단
                     override fun shouldInterceptRequest(
                         view: WebView?, request: WebResourceRequest?
                     ): android.webkit.WebResourceResponse? {
                         try {
                             val u = request?.url?.toString()
-                            if (u != null && MediaUrlUtils.isMediaStreamUrl(u)) {
-                                onMediaUrl(u)
+                            if (u != null) {
+                                if (MediaUrlUtils.isMediaStreamUrl(u)) {
+                                    // 미디어 스트림은 항상 감지(페이지 URL·UA 포함)하고 절대 차단하지 않는다
+                                    emitMediaUrl(u)
+                                } else if (AdBlockPolicy.shouldBlockRequest(u, request.isForMainFrame, adBlockEnabledState.value)) {
+                                    logBlocked("광고", u)
+                                    return android.webkit.WebResourceResponse(
+                                        "text/plain",
+                                        "utf-8",
+                                        200,
+                                        "OK",
+                                        mapOf(
+                                            "Cache-Control" to "no-store",
+                                            "Access-Control-Allow-Origin" to "*"
+                                        ),
+                                        java.io.ByteArrayInputStream(ByteArray(0))
+                                    )
+                                }
                             }
-                        } catch (_: Throwable) {}
+                        } catch (_: Throwable) {
+                        }
                         return super.shouldInterceptRequest(view, request)
                     }
 
@@ -460,6 +543,7 @@ fun WebViewBox(
                         super.doUpdateVisitedHistory(view, url, isReload)
                         url?.let {
                             onUrlChanged(it)
+                            if (WebUrlUtils.isHttpUrl(it)) currentPageUrlRef.set(it)
                             onLog("history: $it")
                         }
                         reportNav(view)
@@ -477,9 +561,9 @@ fun WebViewBox(
                     ): Boolean {
                         val target = request?.url?.toString() ?: return false
 
-                        // ===== 광고/팝업 차단 =====
-                        if (shouldBlockUrl(target)) {
-                            onLog("🚫 차단: ${target.take(80)}")
+                        // ===== v0.9.5: 광고 차단 ON/OFF 정책 (광고 도메인·팝업 리다이렉트 차단, OFF 면 모두 허용) =====
+                        if (AdBlockPolicy.shouldBlockNavigation(target, adBlockEnabledState.value)) {
+                            logBlocked("광고 이동", target)
                             return true  // 로드 차단
                         }
 
@@ -502,7 +586,9 @@ fun WebViewBox(
                 }
 
                 wv.addJavascriptInterface(
-                    JsBridge(onCaption, onAudioChunk, onVideoFound, onUrlChanged, onLog, onMediaUrl),
+                    JsBridge(onCaption, onAudioChunk, onVideoFound, onUrlChanged, onLog) { u ->
+                        emitMediaUrl(u)
+                    },
                     "AndroidBridge"
                 )
 
@@ -563,84 +649,6 @@ private fun Context.findActivity(): Activity? {
         c = c.baseContext
     }
     return null
-}
-
-
-/**
- * 광고/팝업/트래커 도메인 차단.
- * missav 등 성인 사이트의 aggressive 광고 대응.
- */
-private fun shouldBlockUrl(url: String): Boolean {
-    val lower = url.lowercase()
-
-    // 1. 알려진 광고/팝업 패턴
-    val blockPatterns = listOf(
-        "/pop?url=",              // missav 광고 팝업
-        "/popup",
-        "/ad/", "/ads/", "/adv/",
-        "doubleclick.net",
-        "googlesyndication.com",
-        "googleadservices.com",
-        "adservice.google",
-        "popads.net",
-        "popcash.net",
-        "exoclick.com",
-        "juicyads.com",
-        "trafficjunky.net",
-        "adsterra.com",
-        "propellerads.com",
-        "hilltopads.net",
-        "clickadu.com",
-        "onclickads.net",
-        "mgid.com",
-        "taboola.com",
-        "outbrain.com",
-        "diffusedpassionquaking",   // 로그에서 확인된 도메인
-        "traffic-media.co",
-        "tsyndicate.com",
-        "ad-maven.com",
-        "revcontent.com",
-    )
-
-    for (pattern in blockPatterns) {
-        if (lower.contains(pattern)) return true
-    }
-
-    // 2. missav 도메인 화이트리스트 (그 외는 차단)
-    val allowedDomains = listOf(
-        "missav.ws",
-        "missav01.com",
-        "missav.ai",
-        "missav123.com",
-        "missav.com",
-        "mymissav.com",
-        "about:blank",
-        "data:",
-        "blob:",
-    )
-    for (domain in allowedDomains) {
-        if (lower.contains(domain)) return false
-    }
-
-    // 3. 정상 사이트 (YouTube, Vimeo 등) 는 허용
-    val normalDomains = listOf(
-        "youtube.com", "youtu.be",
-        "vimeo.com",
-        "google.com",
-        "w3schools.com",
-        "cnn.com",
-        "wikipedia.org",
-        "soundcloud.com",
-    )
-    for (domain in normalDomains) {
-        if (lower.contains(domain)) return false
-    }
-
-    // 4. 그 외 외부 도메인은 차단 (광고 가능성)
-    // → 하지만 정상 링크도 있을 수 있으니, http(s) 로 시작하는 외부 도메인만 조건부 차단
-    // 일단 로그만 남기고 허용 (필요시 차단으로 변경)
-    android.util.Log.d("WebViewBox", "허용: $url")
-    return false
 }
 
 

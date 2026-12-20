@@ -13,6 +13,7 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.webkit.CookieManager
 import android.widget.FrameLayout
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -37,6 +38,8 @@ import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.Tracks
 import androidx.media3.common.audio.AudioProcessor
+import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.audio.AudioSink
@@ -58,6 +61,8 @@ fun ExoPlayerBox(
     speed: Float,
     /** v0.9.0: 분리 오디오 전용 스트림 URL. 있으면 비디오와 MergingMediaSource 로 합쳐 싱크 재생한다. */
     audioUrl: String? = null,
+    /** v0.9.5: 스트림을 감지한 페이지 URL/User-Agent (Referer·Origin·User-Agent 헤더용) */
+    requestContext: StreamRequestContext = StreamRequestContext(),
     subtitleFile: File? = null,
     subtitleSizeFraction: Float = 0.06f,
     subtitleEnabled: Boolean = true,
@@ -121,6 +126,8 @@ fun ExoPlayerBox(
             volume = if (muted) 0f else 1f
         }
     }
+    // v0.9.5: 현재 로드에 쓰인 헤더 포함 MediaSourceFactory (합체 실패 시 단일 스트림 폴백에서도 재사용)
+    val currentSourceFactory = remember { mutableStateOf<DefaultMediaSourceFactory?>(null) }
 
     // v0.9.1: 비어 있거나 유효하지 않은 URL 은 ExoPlayer 에 넘기지 않는다.
     val safeUrl = url.trim()
@@ -190,11 +197,20 @@ fun ExoPlayerBox(
 
             override fun onPlayerError(error: PlaybackException) {
                 // v0.9.1: MergingMediaSource 로 합체 재생 중 오류가 나면 크래시 대신 단일 스트림으로 1회 폴백한다.
+                // v0.9.5: HTTP 오류면 실제 상태 코드(403/404/410 등)와 문제 URL 을 함께 로그로 남긴다.
                 try {
-                    LogBus.log(
-                        "ExoPlayer",
-                        "재생 오류(${error.errorCodeName}): ${(error.message ?: "").take(180)}"
-                    )
+                    val invalid = findInvalidResponseCode(error)
+                    if (invalid != null) {
+                        LogBus.log(
+                            "ExoPlayer",
+                            "재생 오류(${error.errorCodeName}): HTTP ${invalid.responseCode} @ ${invalid.dataSpec.uri} — ${(error.message ?: "").take(160)}"
+                        )
+                    } else {
+                        LogBus.log(
+                            "ExoPlayer",
+                            "재생 오류(${error.errorCodeName}): ${(error.message ?: "").take(180)}"
+                        )
+                    }
                     if (mergedInUse.value && !fallbackAttempted.value) {
                         fallbackAttempted.value = true
                         mergedInUse.value = false
@@ -210,7 +226,8 @@ fun ExoPlayerBox(
                                 subtitleEnabledState.value,
                                 externalSubtitleState.value
                             )
-                            player.setMediaItem(item)
+                            val f = currentSourceFactory.value ?: DefaultMediaSourceFactory(context)
+                            player.setMediaSource(f.createMediaSource(item))
                             player.prepare()
                             player.play()
                         }
@@ -324,14 +341,50 @@ fun ExoPlayerBox(
                 0L
             }
 
+            // v0.9.5: WebView 가 미디어 스트림을 감지할 때의 페이지 URL/UA + CookieManager 쿠키를
+            // HttpDataSource 요청 헤더(Referer·Origin·User-Agent·Cookie)로 붙인다 → CDN 403 방지.
+            val contextMatchesStream = requestContext.streamUrl != null &&
+                (requestContext.streamUrl == safeUrl || requestContext.streamUrl == effectiveAudioUrl)
+            val cookie = try {
+                val cm = CookieManager.getInstance()
+                StreamHeaderPolicy.mergeCookies(
+                    cm.getCookie(safeUrl),
+                    effectiveAudioUrl?.let { cm.getCookie(it) }
+                )
+            } catch (_: Throwable) {
+                null
+            }
+            val headers = StreamHeaderPolicy.headersFor(
+                context = requestContext,
+                isContextForCurrentStream = contextMatchesStream,
+                cookie = cookie,
+                fallbackUserAgent = WebUrlUtils.userAgent(false)
+            )
+            val httpFactory = DefaultHttpDataSource.Factory()
+                .setAllowCrossProtocolRedirects(true)
+                .setConnectTimeoutMs(15_000)
+                .setReadTimeoutMs(30_000)
+                .setDefaultRequestProperties(StreamHeaderPolicy.dataSourceProperties(headers))
+            StreamHeaderPolicy.userAgentOf(headers)?.let { ua -> httpFactory.setUserAgent(ua) }
+            val sourceFactory = DefaultMediaSourceFactory(httpFactory)
+            currentSourceFactory.value = sourceFactory
+            if (!sameUrl) {
+                LogBus.log(
+                    "ExoPlayer",
+                    "스트림 요청 헤더: UA=${if (headers[StreamHeaderPolicy.HEADER_USER_AGENT]?.isNotBlank() == true) "설정" else "기본"}, " +
+                        "Referer=${headers[StreamHeaderPolicy.HEADER_REFERER]?.take(90) ?: "없음"}, " +
+                        "Origin=${headers[StreamHeaderPolicy.HEADER_ORIGIN] ?: "없음"}, " +
+                        "Cookie=${if (headers[StreamHeaderPolicy.HEADER_COOKIE] != null) "있음" else "없음"}"
+                )
+            }
+
             var merged = false
             if (effectiveAudioUrl != null && MediaUrlUtils.isValidPlaybackUrl(effectiveAudioUrl)) {
                 // v0.9.0: 비디오 전용 + 오디오 전용 분리 스트림을 MergingMediaSource 로 합쳐 싱크 재생.
                 // v0.9.1: 생성·설정·로드 실패 시 크래시하지 않고 단일 스트림으로 폴백한다.
                 try {
-                    val factory = DefaultMediaSourceFactory(context)
-                    val videoSource = factory.createMediaSource(videoItem)
-                    val audioSource = factory.createMediaSource(
+                    val videoSource = sourceFactory.createMediaSource(videoItem)
+                    val audioSource = sourceFactory.createMediaSource(
                         MediaItem.Builder().setUri(effectiveAudioUrl).build()
                     )
                     val merging = MergingMediaSource(videoSource, audioSource)
@@ -360,7 +413,8 @@ fun ExoPlayerBox(
                 }
             } else {
                 try {
-                    player.setMediaItem(videoItem)
+                    // v0.9.5: 헤더가 적용된 MediaSourceFactory 로 HLS/DASH/MP4 모두 로드한다.
+                    player.setMediaSource(sourceFactory.createMediaSource(videoItem))
                 } catch (t: Throwable) {
                     if (t is CancellationException) throw t
                     LogBus.log("ExoPlayer", "미디어 로드 실패(단일 스트림): ${t.message ?: t.javaClass.simpleName}")
@@ -612,6 +666,21 @@ fun ExoPlayerBox(
             }
         }
     }
+}
+
+/**
+ * v0.9.5: PlaybackException 원인 체인에서 HttpDataSource.InvalidResponseCodeException 을 찾는다.
+ * (HTTP 403/404/410 등 실제 응답 코드를 로그에 남기기 위함)
+ */
+private fun findInvalidResponseCode(error: Throwable?): HttpDataSource.InvalidResponseCodeException? {
+    var cur: Throwable? = error
+    var depth = 0
+    while (cur != null && depth < 8) {
+        if (cur is HttpDataSource.InvalidResponseCodeException) return cur
+        cur = cur.cause
+        depth++
+    }
+    return null
 }
 
 /**

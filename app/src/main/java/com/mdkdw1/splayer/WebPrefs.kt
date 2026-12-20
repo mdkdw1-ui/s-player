@@ -15,6 +15,7 @@ object WebPrefs {
     private const val KEY_DESKTOP_UA = "desktop_ua"
     private const val KEY_PIP_ENABLED = "pip_enabled"
     private const val KEY_BG_AUDIO = "background_audio"
+    private const val KEY_AD_BLOCK = "ad_block_enabled"
     private const val MAX_HISTORY = 100
 
     data class HistoryItem(val url: String, val title: String, val time: Long)
@@ -128,6 +129,16 @@ object WebPrefs {
     fun setBackgroundAudioEnabled(context: Context, enabled: Boolean) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit().putBoolean(KEY_BG_AUDIO, enabled).apply()
+    }
+
+    // ===== v0.9.5: 내장 브라우저 광고 차단 ON/OFF (기본 ON) =====
+    fun isAdBlockEnabled(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_AD_BLOCK, true)
+
+    fun setAdBlockEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_AD_BLOCK, enabled).apply()
     }
 
     // ===== 유틸 =====

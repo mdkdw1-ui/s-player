@@ -158,6 +158,14 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     private val _detectedMediaUrl = MutableStateFlow<String?>(null)
     val detectedMediaUrl: StateFlow<String?> = _detectedMediaUrl
 
+    // v0.9.5: 미디어 스트림 감지 시점의 페이지 URL/User-Agent (ExoPlayer Referer/Origin/UA 헤더용)
+    private val _streamRequestContext = MutableStateFlow(StreamRequestContext())
+    val streamRequestContext: StateFlow<StreamRequestContext> = _streamRequestContext
+
+    // v0.9.5: 내장 웹 브라우저 광고 차단 ON/OFF (기본 ON)
+    private val _adBlockEnabled = MutableStateFlow(true)
+    val adBlockEnabled: StateFlow<Boolean> = _adBlockEnabled
+
     // v0.9.0: 분리 오디오 전용 스트림 URL (/a/, a1.mp4, .m4a 등). 비디오와 페어링해 합쳐 재생한다.
     private val _detectedAudioUrl = MutableStateFlow<String?>(null)
     val detectedAudioUrl: StateFlow<String?> = _detectedAudioUrl
@@ -257,6 +265,8 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     private var pipeline: TranslationPipeline? = null
 
     // v0.8.9: ExoPlayer 디코딩 PCM → VAD 청킹 → Groq STT → 번역 → 자막
+    // v0.9.5: SenseVoice 모델 설치/삭제 시 엔진을 재생성하므로 오디오 스레드와의 안전한 공유를 위해 @Volatile
+    @Volatile
     private var pcmEngine: ExoPcmSubtitleEngine? = null
 
     // 플로팅 자막창 버튼 등 다른 화면에서 배속 보정이 바뀌면 VM 상태/엔진에 즉시 반영
@@ -285,6 +295,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             _watchHistory.value = ResumePrefs.getAll(app)
             _pipEnabled.value = WebPrefs.isPipEnabled(app)
             _backgroundAudioEnabled.value = WebPrefs.isBackgroundAudioEnabled(app)
+            _adBlockEnabled.value = WebPrefs.isAdBlockEnabled(app)
         } catch (t: Throwable) {
             LogBus.log("VM", "v0.9.3 설정 복원 실패: ${t.message ?: t.javaClass.simpleName}")
         }
@@ -1180,7 +1191,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     /** WebView/브라우저에서 감지된 미디어 스트림 URL 등록 (미디어가 아니거나 중복이면 무시).
      * v0.9.0: 통합 매니페스트(.m3u8/.mpd) 최우선, 오디오 전용(/a/, a1.mp4 등)은 detectedAudioUrl 에
      * 보관하고 비디오 스트림과 페어링한다. loops/ 루프 영상은 본편 비디오가 있으면 후순위로 무시한다. */
-    fun onMediaUrlDetected(url: String) {
+    fun onMediaUrlDetected(url: String, pageUrl: String? = null, userAgent: String? = null) {
         // v0.9.1: shouldInterceptRequest(백그라운드 스레드)와 JS 브리지(메인 스레드)가 동시에 호출할 수 있어
         // mediaDetectLock 으로 읽기-변경-쓰기를 직렬화한다. 어떤 예외도 앱을 죽이지 않게 여기서 막는다.
         try {
@@ -1194,6 +1205,12 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                 rawUrl = url
             ) ?: return
             val info = outcome.info
+            // v0.9.5: 스트림 감지 컨텍스트(Referer/Origin/UA)를 기록한다. 같은 스트림 재감지라도 최신 페이지·UA 로 갱신.
+            _streamRequestContext.value = StreamRequestContext(
+                streamUrl = url.trim(),
+                pageUrl = pageUrl?.trim()?.takeIf { it.isNotEmpty() },
+                userAgent = userAgent?.trim()?.takeIf { it.isNotEmpty() }
+            )
             if (!outcome.changedVideo && !outcome.changedAudio) {
                 // 같은 스트림 재감지(쿼리만 다른 경우 포함) 또는 루프/매니페스트에 밀린 스트림.
                 if (outcome.ignoredLoop) {
@@ -1220,6 +1237,18 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             _detectedMediaUrl.value = null
             _detectedAudioUrl.value = null
         }
+    }
+
+    // ============ v0.9.5: 내장 브라우저 광고 차단 ON/OFF ============
+    fun setAdBlockEnabled(enabled: Boolean) {
+        val app = getApplication<Application>()
+        WebPrefs.setAdBlockEnabled(app, enabled)
+        _adBlockEnabled.value = enabled
+        LogBus.log("VM", "광고 차단 ${if (enabled) "ON" else "OFF"}")
+    }
+
+    fun toggleAdBlock() {
+        setAdBlockEnabled(!_adBlockEnabled.value)
     }
 
     /**

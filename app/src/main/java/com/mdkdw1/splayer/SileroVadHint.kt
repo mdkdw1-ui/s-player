@@ -28,6 +28,7 @@ class SileroVadHint(
     private val lock = Any()
     private var vad: Vad? = null
     private var disabled = false
+    private var closed = false
     private var errorLogged = false
     private val window = FloatArray(windowSize.coerceAtLeast(1))
     private var windowPos = 0
@@ -68,7 +69,7 @@ class SileroVadHint(
     }
 
     override fun onFrame(frame: FloatArray, length: Int, sampleRate: Int): Boolean? {
-        if (disabled) return null
+        if (disabled || closed) return null
         if (sampleRate != PcmSubtitlePolicy.SAMPLE_RATE) return null
         val n = length.coerceIn(0, frame.size)
         if (n <= 0) return lastSpeech
@@ -116,6 +117,7 @@ class SileroVadHint(
 
     override fun close() {
         synchronized(lock) {
+            closed = true
             try {
                 vad?.release()
             } catch (_: Throwable) {
