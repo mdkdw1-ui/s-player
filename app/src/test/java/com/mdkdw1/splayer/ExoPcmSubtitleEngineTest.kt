@@ -36,10 +36,10 @@ class ExoPcmSubtitleEngineTest {
 
     private fun silence(ms: Int): FloatArray = FloatArray(PcmSubtitlePolicy.msToSamples(ms.toLong(), rate))
 
-    /** 2.3초 말 + 0.32초 묵음 → 청커가 정확히 하나의 청크를 만든다. */
+    /** 1.1초 말 + 0.22초 묵음 → v0.9.4 정책(최소 1.0초·묵음 180ms)에서 청커가 정확히 하나의 청크를 만든다. */
     private fun chunkAudio(): FloatArray {
-        val a = speech(2300)
-        val b = silence(320)
+        val a = speech(1100)
+        val b = silence(220)
         val out = FloatArray(a.size + b.size)
         System.arraycopy(a, 0, out, 0, a.size)
         System.arraycopy(b, 0, out, a.size, b.size)
@@ -304,5 +304,89 @@ class ExoPcmSubtitleEngineTest {
         engine.pushSamples(chunkAudio())
         assertTrue(awaitUntil { cues.any { it.isFinal && it.original == "fresh result" } })
         engine.close()
+    }
+
+    @Test
+    fun modelIsWhisperLargeV3Turbo() {
+        assertEquals("whisper-large-v3-turbo", ExoPcmSubtitleEngine.MODEL)
+    }
+
+    @Test
+    fun translationIsAsync_workerDoesNotWait_andLateTranslationDoesNotOverwriteLatest() {
+        val firstTranslationStarted = CompletableDeferred<Unit>()
+        val releaseFirstTranslation = CompletableDeferred<Unit>()
+        var sttCall = 0
+        val cues: MutableList<Cue> = Collections.synchronizedList(mutableListOf())
+        val segments: MutableList<SubtitlePipeline.Segment> = Collections.synchronizedList(mutableListOf())
+        val engine = ExoPcmSubtitleEngine(
+            sourceLangCode = { "en" },
+            targetLangCode = { "ko" },
+            onResult = { o, t, f -> cues.add(Cue(o, t, f)) },
+            onSegment = { segments.add(it) },
+            apiKeyProvider = { "test-key" },
+            groqTranscribe = { _, _, _ ->
+                val idx = synchronized(this) { ++sttCall }
+                if (idx == 1) PcmSttResult.Success("first", "en") else PcmSttResult.Success("second", "en")
+            },
+            translateFn = { text, _, _ ->
+                if (text == "first") {
+                    firstTranslationStarted.complete(Unit)
+                    releaseFirstTranslation.await()
+                    "번역:first"
+                } else {
+                    "번역:$text"
+                }
+            },
+            delayFn = {}
+        )
+        engine.setActive(true)
+        engine.pushSamples(chunkAudio())
+        runBlocking { withTimeout(2000) { firstTranslationStarted.await() } }
+
+        // 번역이 막혀 있어도 워커는 다음 청크 STT 를 바로 처리한다
+        engine.pushSamples(chunkAudio())
+        assertTrue("second STT must run while first translation is blocked", awaitUntil { sttCall == 2 })
+        assertTrue(awaitUntil { cues.any { !it.isFinal && it.original == "second" } })
+
+        // 이제 첫 청크 번역이 늦게 끝난다 → 최신 자막(second)을 덮어쓰면 안 된다
+        runBlocking {
+            releaseFirstTranslation.complete(Unit)
+            delay(200)
+        }
+        assertTrue(awaitUntil { cues.any { it.isFinal && it.original == "second" } })
+        val secondFinal = cues.first { it.isFinal && it.original == "second" }
+        assertEquals("번역:second", secondFinal.translated)
+        assertTrue("late translation must not overwrite latest", cues.none { it.isFinal && it.original == "first" })
+        // 대본(세그먼트)에는 두 청크가 순서대로 남는다
+        assertTrue(awaitUntil { segments.size == 2 })
+        assertEquals("first", segments[0].original)
+        assertEquals("번역:first", segments[0].translated)
+        assertEquals("second", segments[1].original)
+        engine.close()
+    }
+
+    @Test
+    fun translationFailure_keepsOriginalTextAndStillFinalizes() {
+        val h = Harness(
+            responses = ArrayDeque(listOf(PcmSttResult.Success("Hello fallback", "en")))
+        )
+        val failingEngine = ExoPcmSubtitleEngine(
+            sourceLangCode = { "en" },
+            targetLangCode = { "ko" },
+            onResult = { o, t, f -> h.cues.add(Cue(o, t, f)) },
+            onSegment = { h.segments.add(it) },
+            apiKeyProvider = { "test-key" },
+            groqTranscribe = { _, _, _ -> PcmSttResult.Success("Hello fallback", "en") },
+            translateFn = { _, _, _ -> throw IllegalStateException("translate down") },
+            delayFn = {}
+        )
+        failingEngine.setActive(true)
+        failingEngine.pushSamples(chunkAudio())
+        assertTrue(awaitUntil { h.cues.any { it.isFinal } })
+        val cue = h.cues.first { it.isFinal }
+        assertEquals("Hello fallback", cue.original)
+        assertEquals("Hello fallback", cue.translated)
+        assertEquals(1, h.segments.size)
+        failingEngine.close()
     }
 }

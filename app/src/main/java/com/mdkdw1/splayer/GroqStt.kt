@@ -22,7 +22,7 @@ object GroqStt {
 
     private const val TAG = "GroqStt"
     private const val ENDPOINT = "https://api.groq.com/openai/v1/audio/transcriptions"
-    private const val MODEL = "whisper-large-v3"
+    private const val MODEL = "whisper-large-v3-turbo"
     private const val MAX_CHUNK_BYTES = 20 * 1024 * 1024
     private const val CONCURRENCY = 2
     private const val MAX_ATTEMPTS = 8

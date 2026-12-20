@@ -28,7 +28,7 @@ import kotlin.math.sqrt
  * 기존 AudioCaptureService 의 FloatArray(48kHz)를 받아:
  * 1) 저볼륨 자동 게인([LowVolumeAgc]) → 실시간 RMS 기반 VAD 로 말 시작/끝(무음 450ms) 감지
  * 2) 문장 단위(최소 0.9초 ~ 최대 배속별 5.5~9초)로 16kHz PCM WAV 인코딩
- * 3) Groq whisper-large-v3 로 저지연 STT (429/5xx/네트워크 일시 오류는 백오프 재시도)
+ * 3) Groq whisper-large-v3-turbo 로 저지연 STT (429/5xx/네트워크 일시 오류는 백오프 재시도)
  * 4) TexTraTranslator -> GoogleTranslator 자동 폴백 번역
  * 5) 인앱 SubtitleCue + FloatingSubtitleService 동시 전송
  *
@@ -52,7 +52,7 @@ class LiveSttEngine(
     companion object {
         private const val TAG = "LiveSttEngine"
         private const val GROQ_ENDPOINT = "https://api.groq.com/openai/v1/audio/transcriptions"
-        private const val MODEL = "whisper-large-v3"
+        private const val MODEL = "whisper-large-v3-turbo"
 
         // VAD 파라미터
         private const val SPEECH_RMS_THRESHOLD = 0.015f

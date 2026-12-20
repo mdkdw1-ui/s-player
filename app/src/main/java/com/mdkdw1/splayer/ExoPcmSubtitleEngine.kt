@@ -18,6 +18,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 /** Groq(또는 주입된 가짜) STT 호출 결과 — 재시도 여부를 구분한다. */
 sealed class PcmSttResult {
@@ -31,11 +32,18 @@ sealed class PcmSttResult {
  * v0.8.9: ExoPlayer `TeeAudioProcessor` 가 실시간으로 넘겨준 16kHz 모노 PCM 을
  * [PcmSubtitleChunker] 로 문장 단위 청킹 → Groq STT → 번역 → 자막 콜백으로 흘린다.
  *
+ * v0.9.4 실시간 지연 개선:
+ * - 기본 STT 모델을 `whisper-large-v3-turbo` 로 바꿔 왕복 지연을 줄인다.
+ * - STT(워커 루프)와 번역을 분리했다. 원문은 즉시 화면에 띄우고, 번역은 별도 번역 루프(큐)로
+ *   넘겨 워커가 번역 완료를 기다리지 않고 곧바로 다음 청크 STT 를 처리한다.
+ * - 각 자막에 단조 증가 sequence 를 붙이고, 번역 결과가 돌아왔을 때 generation 과
+ *   최신 sequence 를 확인해 이전 청크의 늦은 번역이 최신 자막을 덮어쓰지 않게 한다.
+ *
  * 안정성:
  * - Groq 가 429/5xx/네트워크 오류로 실패하면 [LiveSttPolicy] 백오프로 재시도하고,
  *   그래도 실패하면 로컬 Whisper 폴백([localFallback])을 시도한 뒤 다음 청크로 계속 이어진다.
  * - 워커 루프는 예외가 나도 절대 죽지 않는다.
- * - 대기 큐는 상한(3)을 두고 오래된 청크부터 버려 1.0x~4.0x 배속에서도 지연이 쌓이지 않는다.
+ * - 대기 큐는 상한(2)을 두고 오래된 청크부터 버려 1.0x~4.0x 배속에서도 지연이 쌓이지 않는다.
  * - 오버랩으로 겹친 텍스트는 [OverlapTextDedup] 로 제거한다.
  *
  * [groqTranscribe], [delayFn], [localFallback] 을 주입하면 JVM 단위 테스트가 가능하다.
@@ -61,7 +69,12 @@ class ExoPcmSubtitleEngine(
     companion object {
         private const val TAG = "ExoPcmStt"
         private const val ENDPOINT = "https://api.groq.com/openai/v1/audio/transcriptions"
-        private const val MODEL = "whisper-large-v3"
+
+        /** v0.9.4: 실시간 스트리밍용 경량 모델 — large-v3 대비 왕복 지연이 크게 짧다. */
+        internal const val MODEL = "whisper-large-v3-turbo"
+
+        /** 번역 대기 큐 용량(넘치면 가장 오래된 번역 작업을 버린다). */
+        private const val TRANSLATION_QUEUE_CAPACITY = 2
     }
 
     private class WorkChunk(
@@ -70,11 +83,38 @@ class ExoPcmSubtitleEngine(
         val generation: Int
     )
 
+    /** 비동기 번역 루프로 넘기는 작업 단위. */
+    private class TranslationJob(
+        val generation: Int,
+        val seq: Long,
+        val original: String,
+        val actualSource: String,
+        val targetLang: String,
+        val positionMs: Long,
+        val durationMs: Long
+    )
+
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val queue = BoundedUtteranceQueue<WorkChunk>(PcmSubtitlePolicy.QUEUE_CAPACITY, clock)
     private val wake = Channel<Unit>(Channel.CONFLATED)
+    private val translationQueue =
+        BoundedUtteranceQueue<TranslationJob>(TRANSLATION_QUEUE_CAPACITY, clock)
+    private val translationWake = Channel<Unit>(Channel.CONFLATED)
     private val chunkLock = Any()
     private val chunker = PcmSubtitleChunker()
+
+    /** 자막 원문마다 부여하는 단조 증가 순서 번호 — 늦은 번역 결과를 가려내는 데 쓴다. */
+    private val sequence = AtomicLong(0L)
+
+    /** 화면에 표시된(또는 표시할 예정인) 최신 원문의 sequence. 0 이면 유효한 최신 자막 없음. */
+    private val latestSeq = AtomicLong(0L)
+
+    @Volatile
+    private var sttBusy = false
+
+    /** 마지막으로 최종(번역 포함) 자막이 화면에 반영된 sequence. */
+    @Volatile
+    private var finalDeliveredSeq = 0L
 
     @Volatile
     private var active = false
@@ -114,6 +154,7 @@ class ExoPcmSubtitleEngine(
 
     init {
         scope.launch { runLoop() }
+        scope.launch { translationLoop() }
     }
 
     /**
@@ -127,6 +168,9 @@ class ExoPcmSubtitleEngine(
             generation++
             chunker.reset()
             queue.clear()
+            translationQueue.clear()
+            latestSeq.set(0L)
+            finalDeliveredSeq = 0L
             lastOriginalText = ""
             if (on) {
                 lastError = ""
@@ -139,6 +183,7 @@ class ExoPcmSubtitleEngine(
         }
         try {
             wake.trySend(Unit)
+            translationWake.trySend(Unit)
         } catch (_: Throwable) {
         }
     }
@@ -172,9 +217,13 @@ class ExoPcmSubtitleEngine(
             generation++
             chunker.reset()
             queue.clear()
+            translationQueue.clear()
+            latestSeq.set(0L)
+            finalDeliveredSeq = 0L
         }
         try {
             wake.close()
+            translationWake.close()
         } catch (_: Throwable) {
         }
         scope.cancel()
@@ -212,6 +261,8 @@ class ExoPcmSubtitleEngine(
         if (clock() - lastCueAtMs < PcmSubtitlePolicy.HIDE_AFTER_IDLE_MS) return
         cueVisible = false
         lastOriginalText = ""
+        // 대기 중인 번역이 지워진 자막을 다시 띄우지 않도록 최신 sequence 를 무효화한다.
+        latestSeq.set(0L)
         try {
             onResult("", "", true)
         } catch (_: Throwable) {
@@ -231,92 +282,154 @@ class ExoPcmSubtitleEngine(
             return
         }
 
-        status(gen, "transcribing", "인식 중...")
-        val stt = transcribeWithRetry(wavBytes, srcLang, gen)
-        if (!isStillActive(gen)) return
+        var seq = 0L
+        sttBusy = true
+        try {
+            status(gen, "transcribing", "인식 중...")
+            val stt = transcribeWithRetry(wavBytes, srcLang, gen)
+            if (!isStillActive(gen)) return
 
-        var original = (stt as? PcmSttResult.Success)?.text?.trim().orEmpty()
-        var detectedLang = (stt as? PcmSttResult.Success)?.language
-        var usedLocalFallback = false
+            var original = (stt as? PcmSttResult.Success)?.text?.trim().orEmpty()
+            var detectedLang = (stt as? PcmSttResult.Success)?.language
+            var usedLocalFallback = false
 
-        if (original.length < 2 || isHallucination(original)) {
-            // Groq 실패(또는 무의미한 결과) → 로컬 Whisper 모델이 설치돼 있으면 오프라인 폴백
-            if (original.isEmpty() && localFallback != null) {
-                status(gen, "transcribing", "로컬 Whisper 인식 중...")
-                val local = try {
-                    localFallback.invoke(wavBytes, srcLang)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Throwable) {
-                    LogBus.log(TAG, "로컬 폴백 예외: ${e.message}")
-                    null
-                }?.trim().orEmpty()
-                if (local.isNotEmpty()) {
-                    original = local
-                    detectedLang = null
-                    usedLocalFallback = true
+            if (original.length < 2 || isHallucination(original)) {
+                // Groq 실패(또는 무의미한 결과) → 로컬 Whisper 모델이 설치돼 있으면 오프라인 폴백
+                if (original.isEmpty() && localFallback != null) {
+                    status(gen, "transcribing", "로컬 Whisper 인식 중...")
+                    val local = try {
+                        localFallback.invoke(wavBytes, srcLang)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Throwable) {
+                        LogBus.log(TAG, "로컬 폴백 예외: ${e.message}")
+                        null
+                    }?.trim().orEmpty()
+                    if (local.isNotEmpty()) {
+                        original = local
+                        detectedLang = null
+                        usedLocalFallback = true
+                    }
                 }
             }
-        }
-        if (!isStillActive(gen)) return
+            if (!isStillActive(gen)) return
 
-        if (original.length < 2 || isHallucination(original)) {
-            if (stt == null && original.isEmpty()) {
-                // Groq 실패 & 로컬 폴백 없음 → 오류 상태를 남기고 다음 청크로 계속
-                status(gen, "error", "음성 인식 실패 · 계속")
-            } else {
+            if (original.length < 2 || isHallucination(original)) {
+                if (stt == null && original.isEmpty()) {
+                    // Groq 실패 & 로컬 폴백 없음 → 오류 상태를 남기고 다음 청크로 계속
+                    status(gen, "error", "음성 인식 실패 · 계속")
+                } else {
+                    status(gen, "listening", "듣는 중...")
+                }
+                return
+            }
+
+            if (!usedLocalFallback) {
+                detectedLang?.takeIf { it.isNotBlank() }?.let {
+                    try {
+                        onLanguageDetected(it)
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+
+            // 0.25초 오버랩으로 앞 청크 끝과 겹친 말머리 제거
+            val deduped = OverlapTextDedup.removeOverlap(lastOriginalText, original)
+            lastOriginalText = original
+            if (deduped.isBlank()) {
+                status(gen, "listening", "듣는 중...")
+                return
+            }
+
+            // 새 원문에 단조 증가 sequence 를 부여하고 최신으로 기록한다.
+            seq = sequence.incrementAndGet()
+            latestSeq.set(seq)
+
+            // 원문 먼저 표시 (번역을 기다리지 않는다)
+            deliver(gen, deduped, "", isFinal = false)
+
+            // 번역(TexTra 우선 → Google 폴백)은 별도 번역 루프로 넘기고
+            // 워커는 곧바로 다음 청크 STT 를 처리한다.
+            status(gen, "translating", "번역 중...")
+            val actualSource = SubtitleTextUtils.resolveSourceLang(srcLang, detectedLang)
+            val pos = positionProvider().coerceAtLeast(0L)
+            val dropped = translationQueue.offer(
+                TranslationJob(gen, seq, deduped, actualSource, tgtLang, pos, item.durationMs)
+            )
+            if (dropped > 0) {
+                LogBus.log(TAG, "번역 큐 포화 — 오래된 번역 ${dropped}건 생략")
+            }
+            try {
+                translationWake.trySend(Unit)
+            } catch (_: Throwable) {
+            }
+        } finally {
+            sttBusy = false
+            // 번역이 STT 처리 도중에 이미 끝났다면 여기서 상태를 되돌린다.
+            if (seq != 0L && isStillActive(gen) && latestSeq.get() == seq && finalDeliveredSeq == seq) {
                 status(gen, "listening", "듣는 중...")
             }
-            return
         }
+    }
 
-        if (!usedLocalFallback) {
-            detectedLang?.takeIf { it.isNotBlank() }?.let {
-                try {
-                    onLanguageDetected(it)
-                } catch (_: Throwable) {
+    /** 별도 번역 루프 — STT 워커와 독립적으로 번역만 순서대로 처리한다. */
+    private suspend fun translationLoop() {
+        while (!closed) {
+            val job = translationQueue.takeNext(PcmSubtitlePolicy.MAX_QUEUE_AGE_MS)
+            if (job == null) {
+                withTimeoutOrNull(PcmSubtitlePolicy.IDLE_POLL_MS) {
+                    try {
+                        translationWake.receive()
+                    } catch (_: Exception) {
+                    }
                 }
+                continue
+            }
+            try {
+                processTranslation(job)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                LogBus.log(TAG, "번역 처리 예외(루프 계속): ${e.message}")
             }
         }
+    }
 
-        // 0.3초 오버랩으로 앞 청크 끝과 겹친 말머리 제거
-        val deduped = OverlapTextDedup.removeOverlap(lastOriginalText, original)
-        lastOriginalText = original
-        if (deduped.isBlank()) {
-            status(gen, "listening", "듣는 중...")
-            return
-        }
+    private suspend fun processTranslation(job: TranslationJob) {
+        val gen = job.generation
+        if (!isStillActive(gen)) return
 
-        // 원문 먼저 표시
-        deliver(gen, deduped, "", isFinal = false)
-
-        // 번역 (TexTra 우선 → Google 폴백, 실패 시 원문 유지)
-        status(gen, "translating", "번역 중...")
-        val actualSource = SubtitleTextUtils.resolveSourceLang(srcLang, detectedLang)
-        val translated = if (actualSource != "auto" && actualSource == tgtLang) {
-            deduped
+        val translated = if (job.actualSource != "auto" && job.actualSource == job.targetLang) {
+            job.original
         } else {
             try {
-                translateFn(deduped, tgtLang, actualSource).ifBlank { deduped }
+                translateFn(job.original, job.targetLang, job.actualSource).ifBlank { job.original }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
                 LogBus.log(TAG, "번역 실패(원문 유지): ${e.message}")
-                deduped
+                job.original
             }
         }
         if (!isStillActive(gen)) return
 
-        deliver(gen, deduped, translated, isFinal = true)
+        // 이전 청크의 늦은 번역 결과는 최신 원문 자막을 덮어쓰지 않는다.
+        val isLatest = latestSeq.get() == job.seq
+        if (isLatest) {
+            deliver(gen, job.original, translated, isFinal = true)
+            finalDeliveredSeq = job.seq
+        }
 
-        val pos = positionProvider().coerceAtLeast(0L)
-        val endMs = pos + item.durationMs.coerceAtLeast(1000L)
+        // 세그먼트(대본)에는 순서대로 모두 남긴다.
+        val endMs = job.positionMs + job.durationMs.coerceAtLeast(1000L)
         try {
-            onSegment(SubtitlePipeline.Segment(pos, endMs, deduped, translated))
+            onSegment(SubtitlePipeline.Segment(job.positionMs, endMs, job.original, translated))
         } catch (_: Throwable) {
         }
 
-        status(gen, "listening", "듣는 중...")
+        if (isLatest && !sttBusy) {
+            status(gen, "listening", "듣는 중...")
+        }
     }
 
     private fun deliver(gen: Int, original: String, translated: String, isFinal: Boolean) {
