@@ -135,12 +135,14 @@ class LiveSttPolicyTest {
     @Test
     fun v095SyncPolicy_constants() {
         assertEquals(20L, LiveSttPolicy.VAD_FRAME_MS)
-        assertEquals(220L, LiveSttPolicy.SILENCE_FLUSH_MS)
+        // v0.9.7: 220→120ms 플러시, 최소 900→800ms, 최대 2800→2200ms
+        assertEquals(120L, LiveSttPolicy.SILENCE_FLUSH_MS)
+        assertEquals(800L, LiveSttPolicy.MIN_CHUNK_MS)
         assertEquals(250L, LiveSttPolicy.OVERLAP_MS)
         assertEquals(0.015f, LiveSttPolicy.SPEECH_RMS_THRESHOLD, 0f)
         assertEquals(4, LiveSttPolicy.SYNC_QUEUE_CAPACITY)
         assertEquals(4500L, LiveSttPolicy.SYNC_QUEUE_MAX_AGE_MS)
-        assertEquals(2800L, LiveSttPolicy.SYNC_BASE_MAX_CHUNK_MS)
+        assertEquals(2200L, LiveSttPolicy.SYNC_BASE_MAX_CHUNK_MS)
         assertEquals(6000L, LiveSttPolicy.SYNC_HARD_MAX_CHUNK_MS)
         // 새 정책이 기존(5.5초/12초)보다 더 짧아 자막 지연을 줄인다
         assertTrue(LiveSttPolicy.SYNC_BASE_MAX_CHUNK_MS < LiveSttPolicy.BASE_MAX_CHUNK_MS)
@@ -150,18 +152,43 @@ class LiveSttPolicyTest {
 
     @Test
     fun syncMaxChunkMs_scalesWithSpeedAndIsCapped() {
-        assertEquals(2800L, LiveSttPolicy.syncMaxChunkMs(1.0f))
-        assertEquals(3500L, LiveSttPolicy.syncMaxChunkMs(1.25f))
-        assertEquals(4200L, LiveSttPolicy.syncMaxChunkMs(1.5f))
-        assertEquals(5600L, LiveSttPolicy.syncMaxChunkMs(2.0f))
-        assertEquals(6000L, LiveSttPolicy.syncMaxChunkMs(2.5f))
+        assertEquals(2200L, LiveSttPolicy.syncMaxChunkMs(1.0f))
+        assertEquals(2750L, LiveSttPolicy.syncMaxChunkMs(1.25f))
+        assertEquals(3300L, LiveSttPolicy.syncMaxChunkMs(1.5f))
+        assertEquals(4400L, LiveSttPolicy.syncMaxChunkMs(2.0f))
+        assertEquals(5500L, LiveSttPolicy.syncMaxChunkMs(2.5f))
         assertEquals(6000L, LiveSttPolicy.syncMaxChunkMs(3.0f))
         assertEquals(6000L, LiveSttPolicy.syncMaxChunkMs(4.0f))
         // 4.0x 에서 6초 상한은 실제 영상 시간 약 1.5초 → 자막 지연 상한 유지
         assertEquals(1500L, LiveSttPolicy.syncMaxChunkMs(4.0f) / 4)
         // 범위 밖/NaN 클램프
-        assertEquals(2800L, LiveSttPolicy.syncMaxChunkMs(0.5f))
-        assertEquals(2800L, LiveSttPolicy.syncMaxChunkMs(Float.NaN))
+        assertEquals(2200L, LiveSttPolicy.syncMaxChunkMs(0.5f))
+        assertEquals(2200L, LiveSttPolicy.syncMaxChunkMs(Float.NaN))
         assertEquals(6000L, LiveSttPolicy.syncMaxChunkMs(16.0f))
+    }
+
+    // ===== v0.9.7: 실시간 싱크 보호 재시도 정책 =====
+
+    @Test
+    fun liveRetryDelay_429AndRetryAfter_neverWait() {
+        assertNull(LiveSttPolicy.liveRetryDelayMs(0, 429, null))
+        assertNull(LiveSttPolicy.liveRetryDelayMs(0, 429, 1L))
+        // Retry-After 헤더가 있으면 코드와 무관하게 대기하지 않는다
+        assertNull(LiveSttPolicy.liveRetryDelayMs(0, 503, 5L))
+        assertNull(LiveSttPolicy.liveRetryDelayMs(0, null, 2L))
+    }
+
+    @Test
+    fun liveRetryDelay_otherTransientErrors_oneShortRetryOnly() {
+        assertEquals(300L, LiveSttPolicy.LIVE_RETRY_WAIT_MS)
+        assertEquals(300L, LiveSttPolicy.liveRetryDelayMs(0, 500, null))
+        assertEquals(300L, LiveSttPolicy.liveRetryDelayMs(0, 503, null))
+        assertEquals(300L, LiveSttPolicy.liveRetryDelayMs(0, 408, null))
+        assertEquals(300L, LiveSttPolicy.liveRetryDelayMs(0, null, null))   // 네트워크 오류
+        // 두 번째 실패부터는 재시도하지 않는다
+        assertNull(LiveSttPolicy.liveRetryDelayMs(1, 500, null))
+        assertNull(LiveSttPolicy.liveRetryDelayMs(1, null, null))
+        // 실시간 대기는 기존 백오프(1s, 2s…)보다 훨씬 짧다
+        assertTrue(LiveSttPolicy.LIVE_RETRY_WAIT_MS < LiveSttPolicy.retryDelayMs(0))
     }
 }

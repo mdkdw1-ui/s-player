@@ -37,7 +37,7 @@ class ExoPcmSubtitleEngineTest {
 
     private fun silence(ms: Int): FloatArray = FloatArray(PcmSubtitlePolicy.msToSamples(ms.toLong(), rate))
 
-    /** 1.1초 말 + 0.22초 묵음 → v0.9.4 정책(최소 1.0초·묵음 180ms)에서 청커가 정확히 하나의 청크를 만든다. */
+    /** 1.1초 말 + 0.22초 묵음 → v0.9.7 정책(최소 0.8초·묵음 120ms)에서 청커가 정확히 하나의 청크(1220ms)를 만든다. */
     private fun chunkAudio(): FloatArray {
         val a = speech(1100)
         val b = silence(220)
@@ -122,7 +122,8 @@ class ExoPcmSubtitleEngineTest {
     }
 
     @Test
-    fun retryable429_thenSuccess_deliversTranslatedCue_withBackoff() {
+    fun retryable429_failsFastWithoutWaiting_thenNextChunkSucceeds() {
+        // v0.9.7: 429(한도 초과)는 대기 재시도하지 않고 이 청크를 바로 건너뛴다
         val h = Harness(
             responses = ArrayDeque(
                 listOf(
@@ -133,26 +134,35 @@ class ExoPcmSubtitleEngineTest {
         )
         h.engine.setActive(true)
         h.engine.pushSamples(chunkAudio())
-        assertTrue(awaitUntil { h.cues.any { it.isFinal } && h.statuses.lastOrNull()?.stage == "listening" })
+        // 첫 청크 429 → 지연 없이 한 번만 호출하고 건너뛴다(자막 없음, 워커는 바로 다음 청크 대기)
+        assertTrue(awaitUntil { h.calls.size == 1 })
+        assertTrue(awaitUntil { h.statuses.any { it.stage == "error" } })
+        assertTrue("429 는 기다렸다 재시도하지 않는다", h.delays.isEmpty())
+        assertEquals(1, h.calls.size)
+        assertTrue(h.cues.none { it.isFinal })
 
+        // 다음 청크는 정상 처리되어 번역까지 나온다
+        h.engine.pushSamples(chunkAudio())
+        assertTrue(awaitUntil { h.cues.any { it.isFinal } })
         val finalCue = h.cues.first { it.isFinal }
         assertEquals("Hello world", finalCue.original)
         assertEquals("번역:Hello world", finalCue.translated)
         // 원문은 먼저(final=false) 표시된다
         assertTrue(h.cues.any { !it.isFinal && it.original == "Hello world" && it.translated == "" })
-        assertEquals(listOf(1000L), h.delays)
         assertEquals(2, h.calls.size)
         assertTrue(h.statuses.any { it.stage == "transcribing" })
         assertTrue(h.statuses.any { it.stage == "translating" })
         assertEquals(1, h.segments.size)
-        // v0.9.5: 청크가 끝난 시점의 재생 위치(12345ms)에서 청크 길이(1.1초 말+180ms 묵음=1280ms)를 빼 시작점을 보정한다
-        assertEquals(11065L, h.segments[0].startMs)
+        // v0.9.7: 1.1초 말 + 120ms 묵음 플러시 + 직전 250ms 프리롤 = 1470ms 청크 → 시작점 = 완료 위치 - 1470ms
+        // (첫 청크는 429로 건너뛰었으므로 두 번째 청크에는 프리롤 250ms가 붙는다)
+        assertEquals(12345L - (250L + 1100L + 120L), h.segments[0].startMs)
         assertEquals(12345L, h.segments[0].endMs)
         h.engine.close()
     }
 
     @Test
-    fun retryable429_honorsRetryAfterSeconds() {
+    fun retryable429_withRetryAfter_doesNotWaitForRetryAfter() {
+        // v0.9.7: Retry-After(7초)가 와도 실시간 자막을 7초 늦게 띄우지 않는다 — 대기 없이 건너뛴다
         val h = Harness(
             responses = ArrayDeque(
                 listOf(
@@ -163,17 +173,66 @@ class ExoPcmSubtitleEngineTest {
         )
         h.engine.setActive(true)
         h.engine.pushSamples(chunkAudio())
-        assertTrue(awaitUntil { h.cues.any { it.isFinal } })
-        assertEquals(listOf(7000L), h.delays)
+        assertTrue(awaitUntil { h.calls.size == 1 })
+        assertTrue(awaitUntil { h.statuses.any { it.stage == "error" } })
+        assertEquals(1, h.calls.size)
+        assertTrue(h.delays.isEmpty())
+        assertTrue(h.cues.none { it.isFinal })
         h.engine.close()
     }
 
     @Test
-    fun networkErrors_exhaustRetries_thenLoopContinuesToNextChunk() {
+    fun retryable5xx_retriesOnceAfterShort300ms_thenSkipsChunk() {
+        // v0.9.7: 5xx 는 300ms 짧게 한 번만 재시도(기존 1s/2s 백오프), 두 번째도 실패하면 건너뛴다
         val h = Harness(
             responses = ArrayDeque(
                 listOf(
-                    PcmSttResult.NetworkError("timeout"),
+                    PcmSttResult.Retryable(503, null, "unavailable"),
+                    PcmSttResult.Retryable(503, null, "unavailable"),
+                    PcmSttResult.Success("Third time works", "en")
+                )
+            )
+        )
+        h.engine.setActive(true)
+        h.engine.pushSamples(chunkAudio())
+        assertTrue(awaitUntil { h.statuses.any { it.stage == "error" } })
+        assertTrue(h.cues.none { it.isFinal })
+        assertEquals(2, h.calls.size)
+        assertEquals(listOf(LiveSttPolicy.LIVE_RETRY_WAIT_MS), h.delays)
+        assertEquals(300L, h.delays[0])
+
+        // 다음 청크는 정상 처리
+        h.engine.pushSamples(chunkAudio())
+        assertTrue(awaitUntil { h.cues.any { it.isFinal && it.original == "Third time works" } })
+        assertEquals(3, h.calls.size)
+        h.engine.close()
+    }
+
+    @Test
+    fun retryable5xx_thenSuccess_onQuickRetry_deliversCue() {
+        val h = Harness(
+            responses = ArrayDeque(
+                listOf(
+                    PcmSttResult.Retryable(500, null, "server error"),
+                    PcmSttResult.Success("Recovered", "en")
+                )
+            )
+        )
+        h.engine.setActive(true)
+        h.engine.pushSamples(chunkAudio())
+        assertTrue(awaitUntil { h.cues.any { it.isFinal } })
+        assertEquals("Recovered", h.cues.first { it.isFinal }.original)
+        assertEquals(2, h.calls.size)
+        assertEquals(listOf(300L), h.delays)
+        h.engine.close()
+    }
+
+    @Test
+    fun networkErrors_retryOnceAfter300ms_thenLoopContinuesToNextChunk() {
+        // v0.9.7: 네트워크 오류는 300ms 짧게 한 번만 재시도하고, 실패하면 건너뛰고 다음 청크로 이어간다
+        val h = Harness(
+            responses = ArrayDeque(
+                listOf(
                     PcmSttResult.NetworkError("timeout"),
                     PcmSttResult.NetworkError("timeout"),
                     PcmSttResult.Success("Second chunk", "en")
@@ -182,16 +241,16 @@ class ExoPcmSubtitleEngineTest {
         )
         h.engine.setActive(true)
         h.engine.pushSamples(chunkAudio())
-        // 첫 청크 3회 시도 모두 실패 → error 상태를 남기고 루프는 살아 있다
+        // 첫 청크 2회 시도 모두 실패 → error 상태를 남기고 루프는 살아 있다
         assertTrue(awaitUntil { h.statuses.any { it.stage == "error" } })
         assertTrue(h.cues.none { it.isFinal })
-        assertEquals(3, h.calls.size)
-        assertEquals(listOf(1000L, 2000L), h.delays)
+        assertEquals(2, h.calls.size)
+        assertEquals(listOf(300L), h.delays)
 
         // 다음 청크는 정상 처리되어 자막이 나온다
         h.engine.pushSamples(chunkAudio())
         assertTrue(awaitUntil { h.cues.any { it.isFinal && it.original == "Second chunk" } })
-        assertEquals(4, h.calls.size)
+        assertEquals(3, h.calls.size)
         assertTrue(h.engine.isActive)
         h.engine.close()
     }
@@ -586,8 +645,8 @@ class ExoPcmSubtitleEngineTest {
         h.engine.pushSamples(chunkAudio())
         assertTrue(awaitUntil { h.cues.any { it.isFinal } })
         assertEquals(1, h.segments.size)
-        // chunkAudio() = 1.1초 말 + 180ms 묵음 플러시 = 1280ms 청크
-        assertEquals(20_000L - 1280L, h.segments[0].startMs)
+        // chunkAudio() = 1.1초 말 + 120ms 묵음 플러시 = 1220ms 청크
+        assertEquals(20_000L - 1220L, h.segments[0].startMs)
         assertEquals(20_000L, h.segments[0].endMs)
         h.engine.close()
     }

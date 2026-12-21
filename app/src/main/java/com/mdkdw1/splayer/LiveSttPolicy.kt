@@ -11,8 +11,8 @@ object LiveSttPolicy {
     /** 큐에서 이보다 오래 기다린 발화는 영상과 너무 벌어지므로 건너뛴다(다만 가장 최신 발화는 처리). */
     const val MAX_QUEUE_AGE_MS = 12_000L
 
-    /** 문장 최소 길이(1.0x 타임라인 ms). */
-    const val MIN_CHUNK_MS = 900L
+    /** 문장 최소 길이(1.0x 타임라인 ms) — v0.9.7: 900→800. */
+    const val MIN_CHUNK_MS = 800L
 
     /** 1.0x 기준 최대 청크 길이. */
     const val BASE_MAX_CHUNK_MS = 5500L
@@ -28,8 +28,8 @@ object LiveSttPolicy {
     /** VAD 프레임 길이(ms) — PcmSubtitleChunker 와 동일. */
     const val VAD_FRAME_MS = 20L
 
-    /** 발화 종료로 보는 묵음 길이(ms) — 450 → 220ms 로 줄여 자막 지연을 줄였다. */
-    const val SILENCE_FLUSH_MS = 220L
+    /** 발화 종료로 보는 묵음 길이(ms) — 450→220(v0.9.5) → 120ms(v0.9.7) 로 줄여 자막 지연을 줄였다. */
+    const val SILENCE_FLUSH_MS = 120L
 
     /** 다음 청크 앞머리에 붙이는 오버랩/프리롤(ms). */
     const val OVERLAP_MS = 250L
@@ -43,15 +43,15 @@ object LiveSttPolicy {
     /** 큐에서 이보다 오래 기다린 발화는 영상과 너무 벌어지므로 건너뛴다. */
     const val SYNC_QUEUE_MAX_AGE_MS = 4500L
 
-    /** 1.0x 타임라인 기준 실시간 최대 청크 길이(ms) — 5.5초 → 2.8초로 줄여 자막 표시를 앞당긴다. */
-    const val SYNC_BASE_MAX_CHUNK_MS = 2800L
+    /** 1.0x 타임라인 기준 실시간 최대 청크 길이(ms) — 5.5초 → 2.8초(v0.9.5) → 2.2초(v0.9.7)로 줄여 자막 표시를 앞당긴다. */
+    const val SYNC_BASE_MAX_CHUNK_MS = 2200L
 
     /** 고배속에서도 1.0x 환산 실시간 청크가 이보다 길어지지 않게 하는 상한. */
     const val SYNC_HARD_MAX_CHUNK_MS = 6000L
 
     /**
      * v0.9.5 실시간(자막 싱크 우선) 최대 청크 길이(1.0x 타임라인 기준 ms).
-     * - 1.0x → 2.8초, 1.25x → 3.5초, 1.5x → 4.2초, 2.0x 이상 → 6.0초 상한
+     * - v0.9.7: 1.0x → 2.2초, 1.25x → 2.75초, 1.5x → 3.3초, 2.0x → 4.4초, 2.5x 이상 → 6.0초 상한
      */
     fun syncMaxChunkMs(speed: Float): Long {
         val s = if (speed.isNaN()) 1f else speed.coerceIn(1f, 4f)
@@ -60,6 +60,9 @@ object LiveSttPolicy {
 
     const val MAX_RETRY_WAIT_MS = 8_000L
     const val MAX_RETRY_AFTER_MS = 15_000L
+
+    /** v0.9.7: 실시간 자막 엔진이 일시 오류 뒤 실제로 기다려 주는 최대 시간(ms). */
+    const val LIVE_RETRY_WAIT_MS = 300L
 
     /**
      * 배속에 따른 최대 청크 길이 (1.0x 타임라인 기준 ms).
@@ -78,6 +81,20 @@ object LiveSttPolicy {
 
     /** 429(rate limit), 408(타임아웃), 5xx 는 일시 오류로 보고 재시도한다. */
     fun isRetryableHttp(code: Int): Boolean = code == 408 || code == 429 || code in 500..599
+
+    /**
+     * v0.9.7: 실시간 자막(PCM·캡처 엔진)용 재시도 대기(ms). null 이면 재시도하지 말고
+     * 그 발화를 건너뛰고 다음 발화로 넘어간다.
+     *
+     * - 429(한도 초과)·Retry-After 헤더가 있으면 기다리지 않는다. 한도 창이 열릴 때까지
+     *   기다리는 동안 자막이 영상과 어긋나고, 그 사이 다음 발화의 STT 도 막힌다.
+     * - 408/5xx·네트워크 오류는 첫 실패에서만 [LIVE_RETRY_WAIT_MS] 짧게 한 번 재시도한다.
+     */
+    fun liveRetryDelayMs(attempt: Int, code: Int? = null, retryAfterSec: Long? = null): Long? {
+        if (retryAfterSec != null && retryAfterSec > 0L) return null
+        if (code == 429) return null
+        return if (attempt == 0) LIVE_RETRY_WAIT_MS else null
+    }
 
     /**
      * 재시도 대기(ms). [attempt] 는 0부터(첫 실패 직후).

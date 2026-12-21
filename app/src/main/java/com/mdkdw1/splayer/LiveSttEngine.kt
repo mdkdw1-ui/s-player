@@ -13,6 +13,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.MediaType.Companion.toMediaType
@@ -33,12 +34,12 @@ import kotlin.math.sqrt
  * 기존 AudioCaptureService 의 FloatArray(48kHz)를 받아:
  * 1) 저볼륨 자동 게인([LowVolumeAgc]) → 실시간 [TimeStretcher] 로 1.0x 타임라인 복원
  * 2) 16kHz 로 리샘플 후 [PcmSubtitleChunker] 로 문장 단위 청킹
- *    (v0.9.5: 적응형 에너지/ZCR VAD · Silero VAD 힌트 · 220ms 묵음 플러시 · 250ms 오버랩/프리롤 ·
- *     최소 0.9초 ~ 실시간 최대 2.8~6초 · 묵음 경계 소프트 분할)
+ *    (v0.9.7: 적응형 에너지/ZCR VAD · Silero VAD 힌트 · 120ms 묵음 플러시 · 250ms 오버랩/프리롤 ·
+ *     최소 0.8초 ~ 실시간 최대 2.2~6초 · 묵음 경계 소프트 분할)
  * 3) Groq whisper-large-v3-turbo (기본) 또는 SenseVoice 오프라인(모델 설치 시)
  *    - AUTO: Groq 429/네트워크 오류 시 SenseVoice 모델이 있으면 즉시 자동 폴백
  *    - OFFLINE: SenseVoice 우선(사용자가 직접 선택)
- *    - 429/5xx/네트워크 일시 오류는 [LiveSttPolicy] 백오프로 재시도
+ *    - 429/Retry-After 는 기다리지 않고 그 발화를 건너뛰며, 5xx/네트워크 오류는 300ms 짧게 1회만 재시도한다(v0.9.7)
  * 4) 원문은 STT 직후 즉시 표시하고, 번역(TexTra → Google 폴백)은 별도 루프로 비동기 처리해
  *    다음 발화 STT 가 번역을 기다리지 않게 했다(늦은 번역은 최신 자막을 덮어쓰지 않음).
  * 5) 인앱 SubtitleCue + FloatingSubtitleService 동시 전송
@@ -71,12 +72,20 @@ class LiveSttEngine(
     /** 테스트 주입용 Groq 호출(없으면 실제 HTTP). */
     private val groqTranscribe: (suspend (wavBytes: ByteArray, language: String, apiKey: String) -> PcmSttResult)? = null,
     /** Groq API 키 공급자(테스트 주입용). */
-    private val apiKeyProvider: () -> String = { BuildConfig.GROQ_API_KEY }
+    private val apiKeyProvider: () -> String = { BuildConfig.GROQ_API_KEY },
+    /** v0.9.7: 번역 한 건의 최대 대기(ms). 넘으면 원문을 유지하고 다음 발화로 넘어간다. */
+    private val translationTimeoutMs: Long = PcmSubtitlePolicy.TRANSLATION_TIMEOUT_MS
 ) {
     companion object {
         private const val TAG = "LiveSttEngine"
         private const val GROQ_ENDPOINT = "https://api.groq.com/openai/v1/audio/transcriptions"
         private const val MODEL = "whisper-large-v3-turbo"
+
+        // v0.9.7: 실시간 STT 호출 상한 — 응답이 없으면 빨리 포기하고 다음 발화로 넘어간다.
+        private const val STT_CONNECT_TIMEOUT_SEC = 5L
+        private const val STT_WRITE_TIMEOUT_SEC = 5L
+        private const val STT_READ_TIMEOUT_SEC = 6L
+        private const val STT_CALL_TIMEOUT_SEC = 7L
 
         /** 이만큼(1.0x 타임라인) 소리가 없으면 플로팅 창에 "소리 대기 중..." 을 조용히 표시한다. */
         private const val IDLE_WAIT_MS = 2500L
@@ -92,9 +101,10 @@ class LiveSttEngine(
 
     private val httpClient: OkHttpClient by lazy {
         HttpClient.newBuilder()
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(30, TimeUnit.SECONDS)
-            .writeTimeout(30, TimeUnit.SECONDS)
+            .connectTimeout(STT_CONNECT_TIMEOUT_SEC, TimeUnit.SECONDS)
+            .readTimeout(STT_READ_TIMEOUT_SEC, TimeUnit.SECONDS)
+            .writeTimeout(STT_WRITE_TIMEOUT_SEC, TimeUnit.SECONDS)
+            .callTimeout(STT_CALL_TIMEOUT_SEC, TimeUnit.SECONDS)
             .build()
     }
 
@@ -503,16 +513,36 @@ class LiveSttEngine(
         }
         val sourceText = merge?.combinedText ?: job.original
 
+        // v0.9.7: 번역은 별도 코루틴으로 돌리고 [translationTimeoutMs] 안에 끝나지 않으면 기다리지 않는다.
         val translated = if (job.actualSource != "auto" && job.actualSource == job.targetLang) {
             sourceText
         } else {
-            try {
-                translateFn(sourceText, job.targetLang, job.actualSource).ifBlank { sourceText }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Throwable) {
-                LogBus.log(TAG, "번역 실패(원문 유지): ${e.message}")
+            val deferred = scope.async {
+                try {
+                    translateFn(sourceText, job.targetLang, job.actualSource).ifBlank { sourceText }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    LogBus.log(TAG, "번역 실패(원문 유지): ${e.message}")
+                    sourceText
+                }
+            }
+            val result = if (translationTimeoutMs > 0L) {
+                try {
+                    withTimeoutOrNull(translationTimeoutMs) { deferred.await() }
+                } catch (e: CancellationException) {
+                    if (!isCurrentGen(job.generation)) throw e
+                    null
+                }
+            } else {
+                deferred.await()
+            }
+            if (result == null) {
+                deferred.cancel()
+                LogBus.log(TAG, "번역 시간 초과(${translationTimeoutMs}ms) — 원문 유지하고 다음 발화로 (seq=${job.seq})")
                 sourceText
+            } else {
+                result
             }
         }
         if (!isCurrentGen(job.generation)) return
@@ -583,8 +613,9 @@ class LiveSttEngine(
 
     /**
      * Groq STT 호출 + 재시도.
-     * - 429/408/5xx/네트워크 오류는 [LiveSttPolicy] 백오프로 재시도한다.
-     * - [abortForOffline] 가 true(SenseVoice 모델 설치됨)이고 429/네트워크 등 즉시 폴백 대상 오류이면
+     * - v0.9.7: 429/Retry-After 는 기다리지 않고, 5xx/네트워크 오류는 [LiveSttPolicy.liveRetryDelayMs] 로
+     *   300ms 짧게 한 번만 재시도한다(실시간 싱크 보호).
+     * - [abortForOffline] 가 true(SenseVoice 모델 설치됨)이고 429/5xx/네트워크 등 즉시 폴백 대상 오류이면
      *   재시도 대기 없이 그 결과를 바로 돌려줘 호출부가 SenseVoice 로 전환하게 한다.
      */
     private suspend fun callGroqWhisper(
@@ -655,11 +686,16 @@ class LiveSttEngine(
                 LogBus.log(TAG, "Groq 일시 오류 · SenseVoice 즉시 전환을 위해 재시도 생략")
                 return lastResult
             }
-            if (attempt < LiveSttPolicy.MAX_GROQ_ATTEMPTS - 1) {
-                val waitMs = LiveSttPolicy.retryDelayMs(attempt, retryAfterSec)
-                LogBus.log(TAG, "Groq 일시 오류 → ${waitMs}ms 후 재시도")
-                delay(waitMs)
+            if (attempt >= LiveSttPolicy.MAX_GROQ_ATTEMPTS - 1) return lastResult
+            // v0.9.7: 실시간 싱크 보호 — 429/Retry-After 는 기다리지 않고, 그 외는 300ms 짧게 1회만.
+            val failureCode = (lastResult as? PcmSttResult.Retryable)?.code
+            val waitMs = LiveSttPolicy.liveRetryDelayMs(attempt, failureCode, retryAfterSec)
+            if (waitMs == null) {
+                LogBus.log(TAG, "Groq 일시 오류 · 실시간 싱크 보호를 위해 재시도 없이 다음 발화로")
+                return lastResult
             }
+            LogBus.log(TAG, "Groq 일시 오류 → ${waitMs}ms 후 1회 재시도")
+            delay(waitMs)
         }
         return lastResult
     }

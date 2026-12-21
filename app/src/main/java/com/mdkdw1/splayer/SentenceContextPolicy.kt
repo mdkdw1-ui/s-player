@@ -214,6 +214,9 @@ class SentenceContextTracker(
     ) {
         val trimmed = text.trim()
         synchronized(lock) {
+            // v0.9.7: 늦게 끝난 더 오래된 발화가 최신 문맥을 덮어쓰지 않게 한다.
+            val current = pending
+            if (current != null && current.generation == generation && seq < current.seq) return
             pending = if (trimmed.isEmpty() || SentenceContextPolicy.isSentenceComplete(trimmed)) {
                 null
             } else {

@@ -49,49 +49,49 @@ class PcmSubtitleChunkerTest {
     }
 
     @Test
-    fun speechThen180msSilence_flushesQuickly() {
+    fun speechThen120msSilence_flushesQuickly() {
         val chunker = PcmSubtitleChunker()
         val chunks = chunker.feed(concat(tone(1200), silence(300)))
         assertEquals(1, chunks.size)
         val c = chunks[0]
-        // 1200ms 말 + 180ms 묵음(20ms 프레임 9개)에서 최소 1000ms 조건을 넘겨 즉시 전송
-        assertEquals(1380L, c.durationMs)
+        // v0.9.7: 1200ms 말 + 120ms 묵음(20ms 프레임 6개)에서 최소 800ms 조건을 넘겨 즉시 전송
+        assertEquals(1320L, c.durationMs)
         assertEquals(1200L, c.speechMs)
         assertEquals(0, c.overlapSamples)
-        assertEquals(PcmSubtitlePolicy.msToSamples(1380, rate), c.samples.size)
-        // 남은 120ms 묵음은 새 청크를 시작하지 않는다
+        assertEquals(PcmSubtitlePolicy.msToSamples(1320, rate), c.samples.size)
+        // 남은 180ms 묵음은 새 청크를 시작하지 않는다
         assertFalse(chunker.isChunking)
     }
 
     @Test
-    fun shortSpeech_waitsForMin1SecondEvenWithSilence() {
+    fun shortSpeech_waitsForMin800msEvenWithSilence() {
         val chunker = PcmSubtitleChunker()
-        // 0.5초 말 + 긴 묵음: 묵음 180ms 시점(0.68s)에는 아직 최소 1.0초 미달 → 1.0초에서 전송
+        // 0.5초 말 + 긴 묵음: 묵음 120ms 시점(0.62s)에는 아직 최소 0.8초 미달 → 0.8초에서 전송
         val chunks = chunker.feed(concat(tone(500), silence(3000)))
         assertEquals(1, chunks.size)
         assertEquals(PcmSubtitlePolicy.MIN_CHUNK_MS, chunks[0].durationMs)
-        assertEquals(1000L, chunks[0].durationMs)
+        assertEquals(800L, chunks[0].durationMs)
         assertEquals(500L, chunks[0].speechMs)
     }
 
     @Test
-    fun continuousSpeech_splitsAtMax2200ms_with250msOverlap() {
+    fun continuousSpeech_splitsAtMax2000ms_with250msOverlap() {
         val chunker = PcmSubtitleChunker()
         val chunks = chunker.feed(tone(9200))
-        // 2200ms × 4 = 8800ms 에서 4개, 남은 400ms 는 아직 최소 길이 미달
+        // 2000ms × 4 = 8000ms 에서 4개, 남은 1200ms 는 아직 최소 길이 미달
         assertEquals(4, chunks.size)
 
         val first = chunks[0]
-        assertEquals(2200L, first.durationMs)
+        assertEquals(2000L, first.durationMs)
         assertEquals(PcmSubtitlePolicy.MAX_CHUNK_MS, first.durationMs)
         assertEquals(PcmSubtitlePolicy.msToSamples(PcmSubtitlePolicy.MAX_CHUNK_MS, rate), first.samples.size)
         assertEquals(0, first.overlapSamples)
 
         val second = chunks[1]
-        // counted(오버랩 제외)가 2200ms에서 잘리고, 앞머리 250ms 오버랩이 붙어 전체 길이는 2450ms
+        // counted(오버랩 제외)가 2000ms에서 잘리고, 앞머리 250ms 오버랩이 붙어 전체 길이는 2250ms
         assertEquals(PcmSubtitlePolicy.MAX_CHUNK_MS + PcmSubtitlePolicy.OVERLAP_MS, second.durationMs)
-        assertEquals(2450L, second.durationMs)
-        assertEquals(PcmSubtitlePolicy.msToSamples(2450, rate), second.samples.size)
+        assertEquals(2250L, second.durationMs)
+        assertEquals(PcmSubtitlePolicy.msToSamples(2250, rate), second.samples.size)
         assertEquals(PcmSubtitlePolicy.msToSamples(PcmSubtitlePolicy.OVERLAP_MS, rate), second.overlapSamples)
         // 앞 0.25초 오버랩은 직전 청크의 마지막 0.25초와 정확히 같아야 한다
         val ov = second.overlapSamples
@@ -111,8 +111,8 @@ class PcmSubtitleChunkerTest {
             assertTrue("countedMs=$countedMs", countedMs in PcmSubtitlePolicy.MIN_CHUNK_MS..PcmSubtitlePolicy.MAX_CHUNK_MS)
             assertTrue("durationMs=${c.durationMs}", c.durationMs <= PcmSubtitlePolicy.MAX_CHUNK_MS + PcmSubtitlePolicy.OVERLAP_MS)
         }
-        // 빠른 청킹: 첫 청크가 2.2초를 넘지 않는다
-        assertTrue(chunks[0].durationMs <= 2200L)
+        // 빠른 청킹: 첫 청크가 2.0초를 넘지 않는다
+        assertTrue(chunks[0].durationMs <= 2000L)
     }
 
     @Test
@@ -121,8 +121,8 @@ class PcmSubtitleChunkerTest {
         val chunks = chunker.feed(concat(silence(500), tone(1200), silence(300)))
         assertEquals(1, chunks.size)
         val c = chunks[0]
-        // 프리롤 250ms + 말 1200ms + 묵음 180ms
-        assertEquals(1630L, c.durationMs)
+        // 프리롤 250ms + 말 1200ms + 묵음 120ms
+        assertEquals(1570L, c.durationMs)
         assertEquals(1200L, c.speechMs)
         assertEquals(PcmSubtitlePolicy.msToSamples(PcmSubtitlePolicy.OVERLAP_MS, rate), c.overlapSamples)
     }
@@ -172,15 +172,20 @@ class PcmSubtitleChunkerTest {
     }
 
     @Test
-    fun policyConstants_matchV094LatencyRequirements() {
-        assertEquals(1000L, PcmSubtitlePolicy.MIN_CHUNK_MS)
-        assertEquals(2200L, PcmSubtitlePolicy.MAX_CHUNK_MS)
-        assertEquals(180L, PcmSubtitlePolicy.SILENCE_FLUSH_MS)
+    fun policyConstants_matchV097LatencyRequirements() {
+        assertEquals(800L, PcmSubtitlePolicy.MIN_CHUNK_MS)
+        assertEquals(2000L, PcmSubtitlePolicy.MAX_CHUNK_MS)
+        assertEquals(120L, PcmSubtitlePolicy.SILENCE_FLUSH_MS)
         assertEquals(250L, PcmSubtitlePolicy.OVERLAP_MS)
         assertEquals(2, PcmSubtitlePolicy.QUEUE_CAPACITY)
         assertEquals(4500L, PcmSubtitlePolicy.MAX_QUEUE_AGE_MS)
         assertEquals(320, PcmSubtitlePolicy.frameSamples())
         assertEquals(16000, PcmSubtitlePolicy.SAMPLE_RATE)
+        // v0.9.7: v0.9.4 값(1000/2200/180)보다 더 짧아 첫 자막·묵음 플러시가 빨라진다
+        assertTrue(PcmSubtitlePolicy.MIN_CHUNK_MS < 1000L)
+        assertTrue(PcmSubtitlePolicy.MAX_CHUNK_MS < 2200L)
+        assertTrue(PcmSubtitlePolicy.SILENCE_FLUSH_MS < 180L)
+        assertEquals(3200L, PcmSubtitlePolicy.TRANSLATION_TIMEOUT_MS)
     }
 
     @Test
@@ -239,13 +244,13 @@ class PcmSubtitleChunkerTest {
         for (i in 0 until firstLen) assertEquals("c1[$i]", input[i], c1.samples[i], 0f)
 
         val c2 = chunks[1]
-        // 다음 청크: 앞 청크 꼬리 250ms 오버랩 + 이어받은 카운트 2.2초 = 2.45초
+        // 다음 청크: 앞 청크 꼬리 250ms 오버랩 + 이어받은 카운트 2.0초 = 2.25초
         assertEquals(PcmSubtitlePolicy.msToSamples(PcmSubtitlePolicy.OVERLAP_MS, rate), c2.overlapSamples)
-        assertEquals(2200L + PcmSubtitlePolicy.OVERLAP_MS, c2.durationMs)
-        assertEquals(2450L, c2.durationMs)
-        assertEquals(PcmSubtitlePolicy.msToSamples(2450, rate), c2.samples.size)
-        // 오버랩을 뺀 나머지는 원본의 1.5초~3.7초와 정확히 같아야 한다(샘플 손실/중복 없음)
-        val counted2 = PcmSubtitlePolicy.msToSamples(2200, rate)
+        assertEquals(2000L + PcmSubtitlePolicy.OVERLAP_MS, c2.durationMs)
+        assertEquals(2250L, c2.durationMs)
+        assertEquals(PcmSubtitlePolicy.msToSamples(2250, rate), c2.samples.size)
+        // 오버랩을 뺀 나머지는 원본의 1.5초~3.5초와 정확히 같아야 한다(샘플 손실/중복 없음)
+        val counted2 = PcmSubtitlePolicy.msToSamples(2000, rate)
         assertEquals(counted2, c2.samples.size - c2.overlapSamples)
         for (i in 0 until counted2) {
             assertEquals("c2[$i]", input[firstLen + i], c2.samples[c2.overlapSamples + i], 0f)
@@ -331,7 +336,7 @@ class PcmSubtitleChunkerTest {
         val chunker = PcmSubtitleChunker(speechHint = noHint)
         val chunks = chunker.feed(concat(tone(1200), silence(300)))
         assertEquals(1, chunks.size)
-        assertEquals(1380L, chunks[0].durationMs)
+        assertEquals(1320L, chunks[0].durationMs)
     }
 
     @Test
@@ -362,7 +367,9 @@ class PcmSubtitleChunkerTest {
     fun policyConstants_v095VadValues() {
         assertEquals(2.5f, PcmSubtitlePolicy.NOISE_FLOOR_RATIO, 0f)
         assertEquals(0.55f, PcmSubtitlePolicy.HOLD_THRESHOLD_RATIO, 0f)
-        assertEquals(2, PcmSubtitlePolicy.HANGOVER_FRAMES)
+        // v0.9.7: 말끝 hangover 2→1 프레임(40→20ms), Silero minSilence 0.15→0.10초
+        assertEquals(1, PcmSubtitlePolicy.HANGOVER_FRAMES)
+        assertEquals(0.10f, PcmSubtitlePolicy.SILERO_MIN_SILENCE_SEC, 0f)
         assertEquals(0.85f, PcmSubtitlePolicy.ZCR_MAX_SPEECH, 0f)
         assertEquals(0.03f, PcmSubtitlePolicy.MAX_ADAPTIVE_RMS_THRESHOLD, 0f)
         assertEquals(0.5f, PcmSubtitlePolicy.SILERO_VAD_THRESHOLD, 0f)

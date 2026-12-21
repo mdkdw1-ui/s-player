@@ -7,6 +7,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
@@ -75,7 +76,9 @@ class ExoPcmSubtitleEngine(
     /** Silero VAD 등 외부 프레임 힌트 공급자(없으면 기본 적응형 VAD). */
     private val vadHintFactory: (() -> SpeechHint?)? = null,
     /** v0.9.6: 문맥 이어 번역(미완결 문장 + 다음 발화를 합쳐 재번역) ON/OFF 공급자. */
-    private val sentenceContextEnabled: () -> Boolean = { true }
+    private val sentenceContextEnabled: () -> Boolean = { true },
+    /** v0.9.7: 번역 한 건의 최대 대기(ms). 넘으면 원문을 유지하고 다음 자막으로 넘어간다. */
+    private val translationTimeoutMs: Long = PcmSubtitlePolicy.TRANSLATION_TIMEOUT_MS
 ) {
 
     companion object {
@@ -87,6 +90,13 @@ class ExoPcmSubtitleEngine(
 
         /** 번역 대기 큐 용량(넘치면 가장 오래된 번역 작업을 버린다). */
         private const val TRANSLATION_QUEUE_CAPACITY = 2
+
+        // v0.9.7: 실시간 STT 호출 상한 — 기본 OkHttp 타임아웃(읽기 30초)은 실시간 자막에서
+        // 너무 길어, 응답이 없으면 빨리 포기하고 다음 청크로 넘어간다.
+        private const val STT_CONNECT_TIMEOUT_SEC = 5L
+        private const val STT_WRITE_TIMEOUT_SEC = 5L
+        private const val STT_READ_TIMEOUT_SEC = 6L
+        private const val STT_CALL_TIMEOUT_SEC = 7L
     }
 
     private class WorkChunk(
@@ -170,9 +180,10 @@ class ExoPcmSubtitleEngine(
 
     private val httpClient: OkHttpClient by lazy {
         HttpClient.newBuilder()
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(30, TimeUnit.SECONDS)
-            .writeTimeout(30, TimeUnit.SECONDS)
+            .connectTimeout(STT_CONNECT_TIMEOUT_SEC, TimeUnit.SECONDS)
+            .readTimeout(STT_READ_TIMEOUT_SEC, TimeUnit.SECONDS)
+            .writeTimeout(STT_WRITE_TIMEOUT_SEC, TimeUnit.SECONDS)
+            .callTimeout(STT_CALL_TIMEOUT_SEC, TimeUnit.SECONDS)
             .build()
     }
 
@@ -603,23 +614,54 @@ class ExoPcmSubtitleEngine(
         }
         val sourceText = merge?.combinedText ?: job.original
 
+        // v0.9.7: 번역은 별도 코루틴으로 돌리고 [translationTimeoutMs] 안에 끝나지 않으면
+        // 기다리지 않는다 — 한 건의 지연이 뒤따르는 자막들의 줄을 세우지 않게 한다.
+        val translateStartedAt = clock()
         val translated = if (job.actualSource != "auto" && job.actualSource == job.targetLang) {
             sourceText
         } else {
-            try {
-                translateFn(sourceText, job.targetLang, job.actualSource).ifBlank { sourceText }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Throwable) {
-                LogBus.log(TAG, "번역 실패(원문 유지): ${e.message}")
+            val deferred = scope.async {
+                try {
+                    translateFn(sourceText, job.targetLang, job.actualSource).ifBlank { sourceText }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    LogBus.log(TAG, "번역 실패(원문 유지): ${e.message}")
+                    sourceText
+                }
+            }
+            val result = if (translationTimeoutMs > 0L) {
+                try {
+                    withTimeoutOrNull(translationTimeoutMs) { deferred.await() }
+                } catch (e: CancellationException) {
+                    // 엔진 종료가 아닌 번역 코루틴 자체의 취소는 그냥 실패(원문 유지)로 처리한다.
+                    if (!isStillActive(gen)) throw e
+                    null
+                }
+            } else {
+                deferred.await()
+            }
+            if (result == null) {
+                deferred.cancel()
+                LogBus.log(
+                    TAG,
+                    "번역 시간 초과(${translationTimeoutMs}ms) — 원문 유지하고 다음 자막으로 (seq=${job.seq})"
+                )
                 sourceText
+            } else {
+                result
             }
         }
+        val translateElapsed = clock() - translateStartedAt
         if (!isStillActive(gen)) return
 
         // 이전 청크의 늦은 번역 결과는 최신 원문 자막을 덮어쓰지 않는다.
         val isLatest = latestSeq.get() == job.seq
         if (isLatest) {
+            LogBus.log(
+                TAG,
+                "자막 표시 seq=${job.seq} | 인식→표시 ${(clock() - job.arrivedAtMs).coerceAtLeast(0L)}ms | 번역 ${translateElapsed}ms | 문맥결합=${merge != null}"
+            )
             deliver(gen, sourceText, translated, isFinal = true)
             finalDeliveredSeq = job.seq
         }
@@ -671,8 +713,12 @@ class ExoPcmSubtitleEngine(
     }
 
     /**
-     * Groq STT 호출 + 재시도. 429/408/5xx/네트워크 오류는 [LiveSttPolicy] 백오프로 재시도하고,
-     * 400/401/403 등 재시도 무의미한 오류는 즉시 포기한다. 성공 시 결과, 최종 실패 시 null.
+     * Groq STT 호출 + 재시도.
+     * v0.9.7: 실시간 싱크 보호를 위해 재시도 대기는 [LiveSttPolicy.liveRetryDelayMs] 로 제한한다.
+     * - 429/Retry-After: 기다리지 않고 즉시 이 청크를 건너뛴다.
+     * - 408/5xx/네트워크 오류: 300ms 짧게 한 번만 재시도.
+     * - 400/401/403 등 재시도 무의미한 오류: 즉시 포기.
+     * 성공 시 결과, 실패 시 마지막 결과(또는 null).
      */
     private suspend fun transcribeWithRetry(
         wavBytes: ByteArray,
@@ -719,11 +765,20 @@ class ExoPcmSubtitleEngine(
                         LogBus.log(TAG, "Groq HTTP ${result.code} · SenseVoice 즉시 전환을 위해 재시도 생략")
                         return result
                     }
-                    if (attempt < LiveSttPolicy.MAX_GROQ_ATTEMPTS - 1) {
-                        val waitMs = LiveSttPolicy.retryDelayMs(attempt, result.retryAfterSec)
-                        status(gen, "transcribing", "재시도 ${attempt + 1}...")
-                        delayFn(waitMs)
+                    if (attempt >= LiveSttPolicy.MAX_GROQ_ATTEMPTS - 1) {
+                        return result
                     }
+                    // v0.9.7: 실시간 싱크 보호 — 429/Retry-After 는 기다리지 않고, 그 외는 짧게 1회만.
+                    val waitMs = LiveSttPolicy.liveRetryDelayMs(attempt, result.code, result.retryAfterSec)
+                    if (waitMs == null) {
+                        LogBus.log(
+                            TAG,
+                            "Groq HTTP ${result.code} · 실시간 싱크 보호를 위해 재시도 대기 없이 이 청크 건너뜀"
+                        )
+                        return result
+                    }
+                    status(gen, "transcribing", "재시도 ${attempt + 1}...")
+                    delayFn(waitMs)
                 }
                 is PcmSttResult.NetworkError -> {
                     lastError = result.message.ifBlank { "네트워크 오류" }
@@ -735,11 +790,17 @@ class ExoPcmSubtitleEngine(
                         LogBus.log(TAG, "Groq 네트워크 오류 · SenseVoice 즉시 전환을 위해 재시도 생략")
                         return result
                     }
-                    if (attempt < LiveSttPolicy.MAX_GROQ_ATTEMPTS - 1) {
-                        val waitMs = LiveSttPolicy.retryDelayMs(attempt, null)
-                        status(gen, "transcribing", "재시도 ${attempt + 1}...")
-                        delayFn(waitMs)
+                    if (attempt >= LiveSttPolicy.MAX_GROQ_ATTEMPTS - 1) {
+                        return result
                     }
+                    // v0.9.7: 실시간 싱크 보호 — 네트워크 오류는 300ms 짧게 1회만 재시도.
+                    val waitMs = LiveSttPolicy.liveRetryDelayMs(attempt, null, null)
+                    if (waitMs == null) {
+                        LogBus.log(TAG, "Groq 네트워크 오류 · 실시간 싱크 보호를 위해 이 청크 건너뜀")
+                        return result
+                    }
+                    status(gen, "transcribing", "재시도 ${attempt + 1}...")
+                    delayFn(waitMs)
                 }
             }
         }

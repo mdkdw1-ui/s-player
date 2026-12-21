@@ -21,20 +21,21 @@ class SttRoutingPolicyTest {
     }
 
     @Test
-    fun immediateFallback_onlyFor429NetworkAuthFailures() {
-        // 즉시 폴백 대상: 한도 초과(429), 타임아웃(408), 네트워크 오프라인, 인증/한도 키 오류(401/403)
+    fun immediateFallback_covers429NetworkAuthAnd5xxFailures() {
+        // v0.9.7: 5xx 포함 모든 일시 오류(Retryable)를 즉시 폴백 대상으로 본다
+        // (한 번 기다렸다 재시도해 봐야 실시간 싱크만 잃는다)
         assertTrue(SttRoutingPolicy.isImmediateOfflineFallback(PcmSttResult.Retryable(429, null, "rate limited")))
         assertTrue(SttRoutingPolicy.isImmediateOfflineFallback(PcmSttResult.Retryable(408)))
+        assertTrue(SttRoutingPolicy.isImmediateOfflineFallback(PcmSttResult.Retryable(500)))
+        assertTrue(SttRoutingPolicy.isImmediateOfflineFallback(PcmSttResult.Retryable(503)))
         assertTrue(SttRoutingPolicy.isImmediateOfflineFallback(PcmSttResult.NetworkError("offline")))
         assertTrue(SttRoutingPolicy.isImmediateOfflineFallback(PcmSttResult.Fatal(401, "unauthorized")))
         assertTrue(SttRoutingPolicy.isImmediateOfflineFallback(PcmSttResult.Fatal(403, "forbidden")))
 
-        // 즉시 폴백 대상이 아님: 성공, 400/404, 5xx(재시도 대상), null
+        // 즉시 폴백 대상이 아님: 성공, 400/404, null
         assertFalse(SttRoutingPolicy.isImmediateOfflineFallback(PcmSttResult.Success("hi", "en")))
         assertFalse(SttRoutingPolicy.isImmediateOfflineFallback(PcmSttResult.Fatal(400, "bad request")))
         assertFalse(SttRoutingPolicy.isImmediateOfflineFallback(PcmSttResult.Fatal(404, "not found")))
-        assertFalse(SttRoutingPolicy.isImmediateOfflineFallback(PcmSttResult.Retryable(500)))
-        assertFalse(SttRoutingPolicy.isImmediateOfflineFallback(PcmSttResult.Retryable(503)))
         assertFalse(SttRoutingPolicy.isImmediateOfflineFallback(null))
     }
 
@@ -55,6 +56,7 @@ class SttRoutingPolicyTest {
         // 오프라인 모드는 이미 SenseVoice 우선이므로 "자동 폴백" 대상이 아니다
         assertFalse(SttRoutingPolicy.shouldFallbackToOffline(SttEngineMode.OFFLINE, true, PcmSttResult.Retryable(429)))
         // 즉시 전환 대상이 아닌 오류는 자동 폴백하지 않는다
+        assertTrue(SttRoutingPolicy.shouldFallbackToOffline(SttEngineMode.AUTO, true, PcmSttResult.Retryable(503)))
         assertFalse(SttRoutingPolicy.shouldFallbackToOffline(SttEngineMode.AUTO, true, PcmSttResult.Fatal(400)))
         assertFalse(SttRoutingPolicy.shouldFallbackToOffline(SttEngineMode.AUTO, true, PcmSttResult.Success("ok")))
         assertFalse(SttRoutingPolicy.shouldFallbackToOffline(SttEngineMode.AUTO, true, null))
