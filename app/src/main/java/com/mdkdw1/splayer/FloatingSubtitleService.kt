@@ -33,6 +33,9 @@ import android.widget.TextView
 import android.widget.Toast
 import kotlin.math.roundToInt
 
+/** v0.9.8: 플로팅 자막창도 앱 설정과 같은 3단계 표시 모드(SubtitleDisplayMode)를 사용한다. */
+private typealias DisplayMode = SubtitleDisplayMode
+
 /**
  * LiveBridge 스타일 시스템 전역 플로팅 자막 오버레이 서비스.
  * - YouTube, OTT, 웹 브라우저, 화상회의 등 어떤 앱 위에도 실시간 이중 자막 표시
@@ -47,8 +50,6 @@ import kotlin.math.roundToInt
  *   조용히 표시하고 직전 자막은 그대로 둔다. 새 소리가 들리면 즉시 새 자막으로 갱신된다.
  */
 class FloatingSubtitleService : Service() {
-
-    enum class DisplayMode { DUAL, TRANSLATED_ONLY, ORIGINAL_ONLY }
 
     private data class PendingCue(
         val original: String,
@@ -157,6 +158,7 @@ class FloatingSubtitleService : Service() {
 
         /**
          * v0.9.3: 플레이어 화면의 자막 스타일(이중 자막 토글·줄 수)을 실행 중인 플로팅 창과 동기화한다.
+         * v0.9.8: 3단계 표시 모드(원문+번역 / 번역만 / 원문만)를 그대로 반영하고 마지막 자막을 다시 그린다.
          */
         fun syncSubtitleStyle(style: SubtitleStyleConfig) {
             val svc = instance ?: return
@@ -165,14 +167,14 @@ class FloatingSubtitleService : Service() {
                     val s = style.normalized()
                     svc.maxLines = s.maxLines.coerceIn(1, 4)
                     svc.applyMaxLines()
-                    if (!s.dualSubtitle && svc.displayMode == DisplayMode.DUAL) {
-                        svc.displayMode = DisplayMode.TRANSLATED_ONLY
-                        svc.applyDisplayMode()
-                    } else if (s.dualSubtitle && svc.displayMode == DisplayMode.TRANSLATED_ONLY) {
-                        svc.displayMode = DisplayMode.DUAL
-                        svc.applyDisplayMode()
-                    }
+                    val modeChanged = svc.displayMode != s.displayMode
+                    svc.displayMode = s.displayMode
                     svc.modeBtn?.text = svc.modeLabel()
+                    if (modeChanged) {
+                        svc.lastCue?.let { svc.renderCue(it) }
+                        svc.applyDisplayMode()
+                        svc.showContextLine(svc.lastContextText)
+                    }
                     svc.savePrefs()
                 } catch (t: Throwable) {
                     LogBus.log(TAG, "스타일 동기화 예외: ${t.message}")
@@ -258,6 +260,8 @@ class FloatingSubtitleService : Service() {
     private var fontSizeSp: Float = 18f
     private var bgAlpha: Int = 205 // 0~255
     private var displayMode: DisplayMode = DisplayMode.DUAL
+    /** v0.9.8: 표시 모드가 바뀔 때 마지막 자막을 다시 그리기 위해 보관한다. */
+    private var lastCue: PendingCue? = null
     private var touchLocked: Boolean = false
     // 컨트롤 헤더를 접어 자막만 깔끔하게 보는 슬림 모드 (SharedPreferences 저장)
     private var slimMode: Boolean = false
@@ -325,9 +329,17 @@ class FloatingSubtitleService : Service() {
         val p = getSharedPreferences(PREFS, MODE_PRIVATE)
         fontSizeSp = p.getFloat("font_size", 18f).coerceIn(12f, 32f)
         bgAlpha = p.getInt("bg_alpha", 205).coerceIn(0, 255)
-        displayMode = try {
-            DisplayMode.valueOf(p.getString("display_mode", DisplayMode.DUAL.name) ?: DisplayMode.DUAL.name)
-        } catch (_: Exception) { DisplayMode.DUAL }
+        displayMode = if (SubtitleStylePrefs.hasStoredDisplayMode(this)) {
+            // v0.9.8: 표시 모드의 단일 저장소는 splayer_style — 앱 설정과 항상 같은 값을 쓴다.
+            SubtitleStylePrefs.load(this).displayMode
+        } else {
+            // 이전 버전에서 플로팅 창 버튼으로만 저장한 값(splayer_overlay_prefs)을 이어받는다.
+            try {
+                SubtitleDisplayMode.fromName(p.getString("display_mode", SubtitleDisplayMode.DUAL.name))
+            } catch (_: Exception) {
+                SubtitleDisplayMode.DUAL
+            }
+        }
         // 역배속 보정 값 복원 (같은 prefs 파일의 speed_correction 키, 전역 SpeedCorrection.current 에도 반영)
         speedCorrection = StretchPrefs.load(this)
         slimMode = p.getBoolean("slim_mode", false)
@@ -458,15 +470,21 @@ class FloatingSubtitleService : Service() {
         }
 
         modeBtn = makeControlButton(modeLabel()) {
-            displayMode = when (displayMode) {
-                DisplayMode.DUAL -> DisplayMode.TRANSLATED_ONLY
-                DisplayMode.TRANSLATED_ONLY -> DisplayMode.ORIGINAL_ONLY
-                DisplayMode.ORIGINAL_ONLY -> DisplayMode.DUAL
-            }
+            displayMode = displayMode.next()
             modeBtn?.text = modeLabel()
             savePrefs()
+            // v0.9.8: 앱 내 플레이어·설정과 즉시 동기화(단일 저장소 SubtitleStylePrefs → 리스너 통지)
+            try {
+                val cfg = SubtitleStylePrefs.load(this@FloatingSubtitleService)
+                SubtitleStylePrefs.save(this@FloatingSubtitleService, cfg.copy(displayMode = displayMode))
+            } catch (t: Throwable) {
+                LogBus.log(TAG, "표시 모드 저장 예외: ${t.message}")
+            }
+            // 마지막 자막을 새 모드로 다시 그린다(모드 변경 직후 빈 화면이 되지 않게).
+            lastCue?.let { renderCue(it) }
             applyDisplayMode()
             showContextLine(lastContextText)
+            showTransientFeedback("표시: ${displayMode.label}")
         }
 
         val decBtn = makeControlButton("A-") {
@@ -657,6 +675,8 @@ class FloatingSubtitleService : Service() {
 
         applyFontSizes()
         applyMaxLines()
+        // v0.9.8: 저장된 표시 모드(원문만 등)를 첫 화면부터 반영한다.
+        applyDisplayMode()
 
         // v0.9.3: 폭/투명도/스냅/줄 수 변경 시 잠깐 나타났다 사라지는 상태 피드백
         feedbackView = TextView(this).apply {
@@ -888,7 +908,9 @@ class FloatingSubtitleService : Service() {
     }
 
     private fun applyFontSizes() {
-        originalTextView?.textSize = (fontSizeSp * 0.74f).coerceAtLeast(11f)
+        // v0.9.8: 원문만 모드에서는 원문이 주 줄이므로 번역문과 같은 크기로 보여준다.
+        originalTextView?.textSize = if (displayMode == DisplayMode.ORIGINAL_ONLY) fontSizeSp
+        else (fontSizeSp * 0.74f).coerceAtLeast(11f)
         previousContextTextView?.textSize = (fontSizeSp * 0.62f).coerceAtLeast(10f)
         translatedTextView?.textSize = fontSizeSp
         nextPreviewTextView?.textSize = (fontSizeSp * 0.62f).coerceAtLeast(10f)
@@ -974,6 +996,13 @@ class FloatingSubtitleService : Service() {
     private fun applyDisplayMode() {
         val hasOrig = !originalTextView?.text.isNullOrBlank()
         val hasTrans = !translatedTextView?.text.isNullOrBlank()
+        // v0.9.8: 원문만 모드에서는 원문을 주 자막처럼(굵게·밝게·큰 글씨) 표시한다.
+        val origIsPrimary = displayMode == DisplayMode.ORIGINAL_ONLY
+        originalTextView?.setTextColor(
+            if (origIsPrimary) UiStyle.floatingTranslatedColor(true) else UiStyle.floatingOriginalColor()
+        )
+        originalTextView?.setTypeface(Typeface.DEFAULT, if (origIsPrimary) Typeface.BOLD else Typeface.NORMAL)
+        applyFontSizes()
         when (displayMode) {
             DisplayMode.DUAL -> {
                 originalTextView?.visibility = if (hasOrig) View.VISIBLE else View.GONE
@@ -1095,35 +1124,52 @@ class FloatingSubtitleService : Service() {
     private fun postUpdate(cue: PendingCue) {
         mainHandler.post {
             try {
-                val orig = cue.original.trim()
-                val trans = cue.translated.trim().ifBlank { orig }
-                if (orig.isBlank() && trans.isBlank()) return@post
-                originalTextView?.text = if (orig.isNotBlank() && (orig != trans || displayMode == DisplayMode.ORIGINAL_ONLY)) orig else ""
-                translatedTextView?.text = trans
-                translatedTextView?.setTextColor(UiStyle.floatingTranslatedColor(cue.isFinal))
-                // 새 자막이 들어왔으니 대기 표시는 즉시 해제
-                applyIdle(false)
-
-                if (cue.playbackSpeed >= 1.25f || cue.playbackSpeed <= 0.75f) {
-                    speedBadgeView?.text = "%.2fx".format(cue.playbackSpeed)
-                    speedBadgeView?.visibility = View.VISIBLE
-                } else {
-                    speedBadgeView?.visibility = View.GONE
-                }
-
-                if (!cue.nextPreview.isNullOrBlank()) {
-                    nextPreviewTextView?.text = "다음 · ${cue.nextPreview}"
-                    nextPreviewTextView?.visibility = View.VISIBLE
-                } else {
-                    nextPreviewTextView?.visibility = View.GONE
-                }
-
-                applyDisplayMode()
-                updateContextLine(trans, cue.isFinal, cue.replacesPrevious)
+                renderCue(cue)
             } catch (e: Exception) {
                 LogBus.log(TAG, "자막 갱신 예외(무시): ${e.message}")
             }
         }
+    }
+
+    /** 메인 스레드 전용: 큐 하나를 현재 [displayMode] 에 맞춰 렌더링한다. */
+    private fun renderCue(cue: PendingCue) {
+        lastCue = cue
+        val orig = cue.original.trim()
+        val trans = cue.translated.trim()
+        if (orig.isBlank() && trans.isBlank()) return
+        val transLine = trans.ifBlank { orig }
+        // v0.9.8: 3단계 표시 모드별로 각 TextView 에 넣을 텍스트를 정한다.
+        //  - 원문+번역: 번역이 있으면 원문(작은 줄) + 번역(주 줄), 번역이 아직 없으면 원문만 주 줄에
+        //  - 번역만: 번역(없으면 원문 폴백)만 주 줄에
+        //  - 원문만: 원문(없으면 번역 폴백)만 주 줄에
+        val origLine = when (displayMode) {
+            DisplayMode.DUAL -> if (orig.isNotBlank() && orig != transLine) orig else ""
+            DisplayMode.TRANSLATED_ONLY -> ""
+            DisplayMode.ORIGINAL_ONLY -> orig.ifBlank { trans }
+        }
+        val transLineForView = if (displayMode == DisplayMode.ORIGINAL_ONLY) "" else transLine
+        originalTextView?.text = origLine
+        translatedTextView?.text = transLineForView
+        translatedTextView?.setTextColor(UiStyle.floatingTranslatedColor(cue.isFinal))
+        // 새 자막이 들어왔으니 대기 표시는 즉시 해제
+        applyIdle(false)
+
+        if (cue.playbackSpeed >= 1.25f || cue.playbackSpeed <= 0.75f) {
+            speedBadgeView?.text = "%.2fx".format(cue.playbackSpeed)
+            speedBadgeView?.visibility = View.VISIBLE
+        } else {
+            speedBadgeView?.visibility = View.GONE
+        }
+
+        if (!cue.nextPreview.isNullOrBlank()) {
+            nextPreviewTextView?.text = "다음 · ${cue.nextPreview}"
+            nextPreviewTextView?.visibility = View.VISIBLE
+        } else {
+            nextPreviewTextView?.visibility = View.GONE
+        }
+
+        applyDisplayMode()
+        updateContextLine(transLine, cue.isFinal, cue.replacesPrevious)
     }
 
     override fun onDestroy() {

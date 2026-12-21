@@ -280,6 +280,18 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         FloatingSubtitleService.syncSpeedCorrection(v)
     }
 
+    // v0.9.8: 플로팅 자막창의 표시 모드 버튼(원문+번역/번역만/원문만)으로 저장값이 바뀌면
+    // 앱 내 플레이어 오버레이·설정까지 즉시 따라오게 한다.
+    private val styleListener: (SubtitleStyleConfig) -> Unit = { cfg ->
+        try {
+            if (_subtitleStyle.value != cfg) {
+                _subtitleStyle.value = cfg
+                FloatingSubtitleService.syncSubtitleStyle(cfg)
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
     // 세그먼트 버퍼
     private val segmentBuffer = mutableListOf<SubtitlePipeline.Segment>()
     private var lastEmitAt = 0L
@@ -293,6 +305,8 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         // 저장된 역배속 보정 값을 먼저 복원한 뒤 파이프라인을 만든다.
         _speedCorrection.value = StretchPrefs.load(app)
         SpeedCorrection.addListener(speedListener)
+        // v0.9.8: 플로팅 창에서 바뀐 표시 모드도 앱 내 오버레이/설정에 즉시 반영
+        SubtitleStylePrefs.addListener(styleListener)
         // v0.9.3: 자막 스타일 · 최근 시청 · PIP/백오디오 설정 복원
         try {
             _subtitleStyle.value = SubtitleStylePrefs.load(app)
@@ -837,14 +851,14 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
     fun exportTranscriptSrt(): java.io.File? {
         val entries = currentTranscriptEntries()
-        val f = TranscriptFileStore.writeSrt(getApplication(), entries, _subtitleStyle.value.dualSubtitle)
+        val f = TranscriptFileStore.writeSrt(getApplication(), entries, _subtitleStyle.value.displayMode == SubtitleDisplayMode.DUAL)
         if (f == null) LogBus.log("VM", "SRT 내보내기: 내보낼 자막 없음/실패")
         return f
     }
 
     fun exportTranscriptTxt(): java.io.File? {
         val entries = currentTranscriptEntries()
-        val f = TranscriptFileStore.writeTxt(getApplication(), entries, _subtitleStyle.value.dualSubtitle)
+        val f = TranscriptFileStore.writeTxt(getApplication(), entries, _subtitleStyle.value.displayMode == SubtitleDisplayMode.DUAL)
         if (f == null) LogBus.log("VM", "TXT 내보내기: 내보낼 자막 없음/실패")
         return f
     }
@@ -965,7 +979,15 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     fun cycleSubtitleBackgroundOpacity() = updateSubtitleStyle { it.copy(backgroundOpacity = SubtitleStyleConfig.nextBackgroundOpacity(it.backgroundOpacity)) }
     fun cycleSubtitlePosition() = updateSubtitleStyle { it.copy(position = it.position.next()) }
     fun cycleSubtitleMaxLines() = updateSubtitleStyle { it.copy(maxLines = SubtitleStyleConfig.nextMaxLines(it.maxLines)) }
-    fun toggleDualSubtitle() = updateSubtitleStyle { it.copy(dualSubtitle = !it.dualSubtitle) }
+    fun cycleSubtitleDisplayMode() = updateSubtitleStyle { it.copy(displayMode = it.displayMode.next()) }
+    fun setSubtitleDisplayMode(mode: SubtitleDisplayMode) = updateSubtitleStyle { it.copy(displayMode = mode) }
+    /** v0.9.3 호환: 이중 자막(원문+번역) ON/OFF. */
+    fun toggleDualSubtitle() = updateSubtitleStyle {
+        it.copy(
+            displayMode = if (it.displayMode == SubtitleDisplayMode.DUAL) SubtitleDisplayMode.TRANSLATED_ONLY
+            else SubtitleDisplayMode.DUAL
+        )
+    }
     fun resetSubtitleStyle() = updateSubtitleStyle { SubtitleStyleConfig.DEFAULT }
 
     fun togglePip() {
@@ -1665,6 +1687,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     override fun onCleared() {
         super.onCleared()
         SpeedCorrection.removeListener(speedListener)
+        SubtitleStylePrefs.removeListener(styleListener)
         pipeline?.close()
         pipeline = null
         senseVoiceJob?.cancel()

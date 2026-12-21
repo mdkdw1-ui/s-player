@@ -53,6 +53,30 @@ object WebLayoutPolicy {
     fun showExpandedControls(isWebMode: Boolean, webToolsExpanded: Boolean, sttPanelOpen: Boolean = false): Boolean =
         webToolsExpanded && !sttPanelOpen
 
+    // ===== v0.9.8: 펼친 설정(도구) 패널 세로 스크롤 =====
+    /** 도구 펼침 설정 패널이 화면 높이에서 차지할 수 있는 최대 비율. 나머지는 영상/웹 영역. */
+    const val EXPANDED_SETTINGS_MAX_FRACTION = 0.58f
+
+    /** 설정 패널이 아무리 길어도 영상/웹 영역에 남겨 둘 최소 높이(dp). */
+    const val EXPANDED_SETTINGS_MIN_VIDEO_DP = 110f
+
+    /** 설정 패널 스크롤 상자의 최소 높이(dp). */
+    const val EXPANDED_SETTINGS_MIN_HEIGHT_DP = 140f
+
+    /**
+     * v0.9.8: 도구 펼침 설정 패널(스크롤 상자)의 최대 높이(dp).
+     * - 화면 높이의 [EXPANDED_SETTINGS_MAX_FRACTION] 이하
+     * - 영상/웹 영역에 [EXPANDED_SETTINGS_MIN_VIDEO_DP] 이상을 남기도록 제한
+     * - 너무 작은 화면에서도 [EXPANDED_SETTINGS_MIN_HEIGHT_DP] 는 확보(단 화면보다 커지지 않음)
+     */
+    fun expandedSettingsMaxHeight(screenHeightDp: Float): Float {
+        if (screenHeightDp.isNaN() || screenHeightDp <= 0f) return EXPANDED_SETTINGS_MIN_HEIGHT_DP
+        val cap = screenHeightDp * EXPANDED_SETTINGS_MAX_FRACTION
+        val leaveVideo = screenHeightDp - EXPANDED_SETTINGS_MIN_VIDEO_DP
+        val limited = cap.coerceAtMost(leaveVideo)
+        return limited.coerceAtLeast(minOf(EXPANDED_SETTINGS_MIN_HEIGHT_DP, screenHeightDp))
+    }
+
     /** 웹 모드에서 바로가기 칩·데스크톱 UA·URL 복사 옵션 줄을 펼칠지. */
     fun showWebOptionChips(isWebMode: Boolean, webToolsExpanded: Boolean, sttPanelOpen: Boolean = false): Boolean =
         isWebMode && webToolsExpanded && !sttPanelOpen

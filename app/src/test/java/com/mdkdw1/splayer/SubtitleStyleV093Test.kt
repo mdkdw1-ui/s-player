@@ -129,7 +129,7 @@ class SubtitleStyleV093Test {
 
     @Test
     fun labels_reflectNormalizedValues() {
-        val s = SubtitleStyleConfig(fontScale = 1.25f, backgroundOpacity = 0.45f, maxLines = 3, dualSubtitle = false)
+        val s = SubtitleStyleConfig(fontScale = 1.25f, backgroundOpacity = 0.45f, maxLines = 3, displayMode = SubtitleDisplayMode.TRANSLATED_ONLY)
         assertEquals("125%", s.fontScaleLabel())
         assertEquals("45%", s.backgroundLabel())
         assertEquals("3줄", s.maxLinesLabel())
@@ -141,10 +141,10 @@ class SubtitleStyleV093Test {
 
     @Test
     fun dualToggle_copyPreservesOtherFields() {
-        val toggled = SubtitleStyleConfig.DEFAULT.copy(dualSubtitle = false)
+        val toggled = SubtitleStyleConfig.DEFAULT.copy(displayMode = SubtitleDisplayMode.TRANSLATED_ONLY)
         assertEquals(SubtitleStyleConfig.DEFAULT_FONT_SCALE, toggled.fontScale, 0.0001f)
         assertEquals(SubtitleStyleConfig.DEFAULT_MAX_LINES, toggled.maxLines)
         assertEquals("번역만", toggled.dualLabel())
-        assertEquals("원문+번역", toggled.copy(dualSubtitle = true).dualLabel())
+        assertEquals("원문+번역", toggled.copy(displayMode = SubtitleDisplayMode.DUAL).dualLabel())
     }
 }

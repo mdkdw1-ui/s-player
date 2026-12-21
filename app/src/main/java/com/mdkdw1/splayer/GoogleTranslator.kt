@@ -1,5 +1,6 @@
 package com.mdkdw1.splayer
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
@@ -13,11 +14,14 @@ class GoogleTranslator {
     companion object {
         private const val TAG = "GoogleTranslator"
 
-        // 인스턴스마다 OkHttpClient 를 새로 만들면 스레드/커넥션 풀이 누수되므로 공유한다.
+        // v0.9.8: 실시간 자막용 짧은 타임아웃 + 공유 클라이언트(HTTP/2 커넥션 재사용).
+        // 이전 connect 15s / read 30s 는 응답이 없을 때 한 건이 너무 오래 붙잡았다.
         private val sharedClient: OkHttpClient by lazy {
             HttpClient.newBuilder()
-                .connectTimeout(15, TimeUnit.SECONDS)
-                .readTimeout(30, TimeUnit.SECONDS)
+                .connectTimeout(3, TimeUnit.SECONDS)
+                .readTimeout(4, TimeUnit.SECONDS)
+                .writeTimeout(3, TimeUnit.SECONDS)
+                .callTimeout(5, TimeUnit.SECONDS)
                 .build()
         }
     }
@@ -36,13 +40,15 @@ class GoogleTranslator {
             val req = Request.Builder()
                 .url(url)
                 .header("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0.0.0 Mobile Safari/537.36")
+                .header("Accept", "application/json")
                 .build()
 
             var lastError: Exception? = null
-            // 일시적인 네트워크 오류는 한 번 재시도한다.
+            // 일시적인 네트워크 오류/5xx 는 한 번 즉시 재시도한다.
             for (attempt in 0..1) {
                 try {
-                    sharedClient.newCall(req).execute().use { resp ->
+                    // v0.9.8: suspend 대기 — 번역 타임아웃으로 취소되면 HTTP 호출도 abort 된다.
+                    sharedClient.newCall(req).await().use { resp ->
                         val body = resp.body?.string() ?: ""
                         if (!resp.isSuccessful) {
                             LogBus.log(TAG, "HTTP ${resp.code}")
@@ -66,12 +72,14 @@ class GoogleTranslator {
                                 val piece = seg.optString(0, "")
                                 sb.append(piece)
                             }
-                            sb.toString()
+                            sb.toString().trim()
                         } catch (e: Exception) {
                             LogBus.log(TAG, "파싱 실패: ${body.take(100)}")
                             ""
                         }
                     }
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     lastError = e
                     LogBus.log(TAG, "예외: ${e.message}")

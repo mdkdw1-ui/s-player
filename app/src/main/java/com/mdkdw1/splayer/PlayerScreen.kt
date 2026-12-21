@@ -325,11 +325,19 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
     }
 
     val liveDotAlpha = rememberLiveDotAlpha()
-    Column(
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
             .background(Brush.verticalGradient(listOf(SPalette.BgDeep, SPalette.BgMid, SPalette.BgDeep)))
     ) {
+        // v0.9.8: 펼친 설정(도구) 패널은 화면 높이의 일부만 차지하고 세로 스크롤된다.
+        // 작은 화면·가로 모드에서도 자막 스타일·최근 시청·재생 옵션·SenseVoice·배속·자막 컨트롤이 잘리지 않는다.
+        val settingsScrollState = rememberScrollState()
+        val settingsMaxHeight = WebLayoutPolicy.expandedSettingsMaxHeight(maxHeight.value).dp
+        LaunchedEffect(webToolsExpanded, sttPanelOpen) {
+            if (!webToolsExpanded || sttPanelOpen) settingsScrollState.scrollTo(0)
+        }
+    Column(modifier = Modifier.fillMaxSize()) {
         val webMode = mode == PlayerMode.WEBVIEW
 
         // 공용 "더보기" 드롭다운 (로컬 모드 TopAppBar · 웹 모드 초슬림 헤더에서 같은 메뉴를 연다)
@@ -367,6 +375,11 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                                 )
                             },
                             onClick = { vm.toggleSentenceContext(); moreMenuOpen = false }
+                        )
+                        // v0.9.8: 자막 표시 모드(원문+번역 → 번역만 → 원문만 순환)
+                        DropdownMenuItem(
+                            text = { Text("🔤 자막 표시: ${subtitleStyle.normalized().displayMode.label} (누르면 변경)") },
+                            onClick = { vm.cycleSubtitleDisplayMode(); moreMenuOpen = false }
                         )
                         DropdownMenuItem(
                             text = { Text("언어: ${modelStatus.language.displayName}") },
@@ -623,6 +636,8 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                 onOpenStt = { sttPanelOpen = true },
                 onBackToWeb = { vm.setMode(PlayerMode.WEBVIEW) },
                 onOpenStyle = { styleDialogOpen = true },
+                displayMode = subtitleStyle.normalized().displayMode,
+                onCycleDisplayMode = { vm.cycleSubtitleDisplayMode() },
                 liveStatusText = liveStatusText,
                 liveStatusIsError = liveStatusIsError
             )
@@ -819,9 +834,38 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
             }
         }
 
+        // (v0.8.7) 미디어 스트림 감지 안내는 레이아웃을 밀지 않는 1줄 플로팅 캡슐 배너로 이동 (Box 내부)
+        // STT 진행률 (실행 중) — v0.8.8: 로컬 모드 기본 화면에서는 숨기고(제목줄 STT % 표시) 도구 펼침 시에만 노출
+        AnimatedVisibility(
+            visible = sttState.running && (webMode || WebLayoutPolicy.showExpandedControls(webMode, webToolsExpanded, sttPanelOpen))
+        ) {
+            Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp)) {
+                LinearProgressIndicator(
+                    progress = { sttState.percent / 100f },
+                    modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(50)),
+                    color = SPalette.IndigoLight,
+                    trackColor = Color(0x333B4A78)
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "[${sttState.stage}] ${sttState.message}",
+                    fontSize = 11.sp,
+                    color = SPalette.TextSecondary
+                )
+            }
+        }
+
+        // ===== v0.9.8: 펼침 설정(도구) 패널 전체를 세로 스크롤 컨테이너로 묶는다 =====
+        // 히어로(외부 자막) · 자막 스타일 · 최근 시청 · 재생 옵션 · Whisper/SenseVoice · 웹 탐색 칩 · 배속 · 자막 컨트롤
+        if (WebLayoutPolicy.showExpandedControls(webMode, webToolsExpanded, sttPanelOpen)) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = settingsMaxHeight)
+                .verticalScroll(settingsScrollState)
+        ) {
         // ===== 외부 브라우저/앱 실시간 자막 바로 시작 (그라디언트 히어로 패널) =====
         // 웹 모드에서는 기본 숨김 — 상단 ⚙(또는 ⋮) 웹 도구 펼침 시에만 크게 표시
-        if (WebLayoutPolicy.showExpandedControls(webMode, webToolsExpanded, sttPanelOpen)) {
         SPlayerPanel(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
             shape = RoundedCornerShape(22.dp),
@@ -969,8 +1013,6 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
             }
         }
 
-        }
-
         // ===== v0.9.3 신규 도구 카드: 자막 스타일 · 최근 시청 이어보기 · 재생 옵션 =====
         if (WebLayoutPolicy.showExpandedControls(webMode, webToolsExpanded, sttPanelOpen)) {
             SubtitleStyleCard(
@@ -982,7 +1024,7 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                 onCycleBackground = { vm.cycleSubtitleBackgroundOpacity() },
                 onCyclePosition = { vm.cycleSubtitlePosition() },
                 onCycleMaxLines = { vm.cycleSubtitleMaxLines() },
-                onToggleDual = { vm.toggleDualSubtitle() },
+                onCycleDisplayMode = { vm.cycleSubtitleDisplayMode() },
                 onToggleSentenceContext = { vm.toggleSentenceContext() },
                 onReset = { vm.resetSubtitleStyle() },
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)
@@ -1111,27 +1153,6 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
             )
         }
 
-        // (v0.8.7) 미디어 스트림 감지 안내는 레이아웃을 밀지 않는 1줄 플로팅 캡슐 배너로 이동 (Box 내부)
-        // STT 진행률 (실행 중) — v0.8.8: 로컬 모드 기본 화면에서는 숨기고(제목줄 STT % 표시) 도구 펼침 시에만 노출
-        AnimatedVisibility(
-            visible = sttState.running && (webMode || WebLayoutPolicy.showExpandedControls(webMode, webToolsExpanded, sttPanelOpen))
-        ) {
-            Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp)) {
-                LinearProgressIndicator(
-                    progress = { sttState.percent / 100f },
-                    modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(50)),
-                    color = SPalette.IndigoLight,
-                    trackColor = Color(0x333B4A78)
-                )
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    "[${sttState.stage}] ${sttState.message}",
-                    fontSize = 11.sp,
-                    color = SPalette.TextSecondary
-                )
-            }
-        }
-
         // ===== 웹 도구 펼침 시: 탐색 칩·바로가기 칩 (기본 접힘, ⚙ / ⋮ 로만 펼침) =====
         if (webMode && webToolsExpanded && !sttPanelOpen) {
             // ===== 웹 탐색 바: 뒤로 / 앞으로 / 새로고침 / 데스크톱 모드 / URL 복사 =====
@@ -1222,6 +1243,14 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                     selected = backgroundAudioEnabled,
                     onClick = { vm.toggleBackgroundAudio() },
                     label = PlaybackFeaturePolicy.backgroundAudioChipLabel(backgroundAudioEnabled),
+                    fontSize = 11,
+                    height = 30.dp
+                )
+                // v0.9.8: 자막 표시 모드 빠른 순환(원문+번역 → 번역만 → 원문만)
+                GlassSelectChip(
+                    selected = subtitleStyle.normalized().displayMode == SubtitleDisplayMode.DUAL,
+                    onClick = { vm.cycleSubtitleDisplayMode() },
+                    label = "🔤 ${subtitleStyle.normalized().displayMode.label}",
                     fontSize = 11,
                     height = 30.dp
                 )
@@ -1385,6 +1414,8 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                 }
             }
         }
+        } // v0.9.8 설정 스크롤 Column 끝
+        } // if (showExpandedControls) 끝
 
         // 본문 영역
         // 현재 재생 시간에 맞는 자막 (오버레이용)
@@ -1787,6 +1818,7 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                 }
             }
         }
+        }
     }
 
     // 방문 기록 다이얼로그
@@ -1798,7 +1830,8 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                 if (history.isEmpty()) {
                     Text("기록 없음")
                 } else {
-                    LazyColumn(modifier = Modifier.height(400.dp)) {
+                    // v0.9.8: 작은 화면·가로 모드에서도 다이얼로그 안에서 스크롤되게 최대 높이만 제한한다.
+                    LazyColumn(modifier = Modifier.fillMaxWidth().heightIn(max = 400.dp)) {
                         items(history) { h ->
                             Row(
                                 modifier = Modifier
@@ -1841,7 +1874,7 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                 if (bookmarks.isEmpty()) {
                     Text("북마크 없음")
                 } else {
-                    LazyColumn(modifier = Modifier.height(400.dp)) {
+                    LazyColumn(modifier = Modifier.fillMaxWidth().heightIn(max = 400.dp)) {
                         items(bookmarks) { b ->
                             Row(
                                 modifier = Modifier
@@ -1883,7 +1916,7 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
             onDismissRequest = { cachePanelOpen = false },
             title = { Text("자막 캐시 (${cacheFiles.size})") },
             text = {
-                LazyColumn(modifier = Modifier.height(300.dp)) {
+                LazyColumn(modifier = Modifier.fillMaxWidth().heightIn(max = 300.dp)) {
                     items(cacheFiles) { f ->
                         Row(
                             modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
@@ -1958,7 +1991,7 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                         onCycleBackground = { vm.cycleSubtitleBackgroundOpacity() },
                         onCyclePosition = { vm.cycleSubtitlePosition() },
                         onCycleMaxLines = { vm.cycleSubtitleMaxLines() },
-                        onToggleDual = { vm.toggleDualSubtitle() },
+                        onCycleDisplayMode = { vm.cycleSubtitleDisplayMode() },
                         onToggleSentenceContext = { vm.toggleSentenceContext() },
                         onReset = { vm.resetSubtitleStyle() }
                     )
@@ -1979,7 +2012,7 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                 if (watchHistory.isEmpty()) {
                     Text("최근 시청 기록이 없습니다\n앱 내 플레이어로 영상을 보면 자동 저장됩니다.")
                 } else {
-                    LazyColumn(modifier = Modifier.height(400.dp)) {
+                    LazyColumn(modifier = Modifier.fillMaxWidth().heightIn(max = 400.dp)) {
                         items(watchHistory) { entry ->
                             RecentWatchRow(
                                 entry = entry,
@@ -2034,7 +2067,7 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                     if (transcriptEntries.isEmpty()) {
                         Text("아직 기록된 자막이 없습니다\n재생 중 자막이 나오면 타임라인이 쌓입니다.")
                     } else {
-                        LazyColumn(modifier = Modifier.height(300.dp)) {
+                        LazyColumn(modifier = Modifier.fillMaxWidth().heightIn(max = 300.dp)) {
                             items(transcriptEntries) { e ->
                                 Column(modifier = Modifier.padding(vertical = 4.dp)) {
                                     Text(
@@ -2082,21 +2115,21 @@ private fun SubtitleStyleControls(
     onCycleBackground: () -> Unit,
     onCyclePosition: () -> Unit,
     onCycleMaxLines: () -> Unit,
-    onToggleDual: () -> Unit,
+    onCycleDisplayMode: () -> Unit,
     onToggleSentenceContext: () -> Unit = {},
     onReset: () -> Unit
 ) {
     val st = style.normalized()
-    // 1줄: 이중 자막 토글 · 문맥 이어 번역 · 위치 · 줄 수
+    // 1줄: 표시 모드(원문+번역→번역만→원문만) · 문맥 이어 번역 · 위치 · 줄 수
     Row(
         modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         GlassSelectChip(
-            selected = st.dualSubtitle,
-            onClick = onToggleDual,
-            label = if (st.dualSubtitle) "🔤 원문+번역" else "🔤 번역만",
+            selected = st.displayMode == SubtitleDisplayMode.DUAL,
+            onClick = onCycleDisplayMode,
+            label = "🔤 ${st.displayMode.label}",
             fontSize = 10,
             height = 30.dp
         )
@@ -2189,7 +2222,7 @@ private fun SubtitleStyleCard(
     onCycleBackground: () -> Unit,
     onCyclePosition: () -> Unit,
     onCycleMaxLines: () -> Unit,
-    onToggleDual: () -> Unit,
+    onCycleDisplayMode: () -> Unit,
     onToggleSentenceContext: () -> Unit = {},
     onReset: () -> Unit,
     modifier: Modifier = Modifier
@@ -2224,7 +2257,7 @@ private fun SubtitleStyleCard(
             onCycleBackground = onCycleBackground,
             onCyclePosition = onCyclePosition,
             onCycleMaxLines = onCycleMaxLines,
-            onToggleDual = onToggleDual,
+            onCycleDisplayMode = onCycleDisplayMode,
             onToggleSentenceContext = onToggleSentenceContext,
             onReset = onReset
         )
@@ -2435,6 +2468,8 @@ private fun LocalCompactControlBar(
     onOpenStt: () -> Unit,
     onBackToWeb: () -> Unit,
     onOpenStyle: () -> Unit = {},
+    displayMode: SubtitleDisplayMode = SubtitleDisplayMode.DUAL,
+    onCycleDisplayMode: () -> Unit = {},
     liveStatusText: String? = null,
     liveStatusIsError: Boolean = false
 ) {
@@ -2474,6 +2509,14 @@ private fun LocalCompactControlBar(
             onClick = onBackToWeb,
             height = 30.dp,
             fontSize = 10
+        )
+        // v0.9.8: 자막 표시 모드 빠른 순환(원문+번역 → 번역만 → 원문만)
+        GlassSelectChip(
+            selected = displayMode == SubtitleDisplayMode.DUAL,
+            onClick = onCycleDisplayMode,
+            label = "🔤 ${displayMode.label}",
+            fontSize = 10,
+            height = 30.dp
         )
         // v0.9.3: 자막 스타일 빠른 열기 (높이 38dp 유지 — 가로 스크롤 안에서만 늘어남)
         GlassSelectChip(

@@ -73,7 +73,7 @@ class UiStyleV093Test {
         assertEquals("PIP ON · 백오디오 ON", UiStyle.featureOptionsBadge(true, true))
         assertEquals("옵션 꺼짐", UiStyle.featureOptionsBadge(false, false))
         val summary = UiStyle.subtitleStyleSummary(
-            SubtitleStyleConfig(fontScale = 1.25f, backgroundOpacity = 0.45f, maxLines = 3, dualSubtitle = false)
+            SubtitleStyleConfig(fontScale = 1.25f, backgroundOpacity = 0.45f, maxLines = 3, displayMode = SubtitleDisplayMode.TRANSLATED_ONLY)
         )
         assertTrue(summary.contains("125%"))
         assertTrue(summary.contains("45%"))

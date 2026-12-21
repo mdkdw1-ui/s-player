@@ -1,6 +1,7 @@
 package com.mdkdw1.splayer
 
 import android.content.Context
+import java.util.concurrent.CopyOnWriteArraySet
 import kotlin.math.roundToInt
 
 /** v0.9.3: 자막 세로 위치. */
@@ -18,9 +19,48 @@ enum class SubtitlePosition(val label: String) {
 }
 
 /**
+ * v0.9.8: 자막 표시 모드 — 원문과 번역 중 무엇을 어떻게 보여줄지 3단계로 고른다.
+ * - [DUAL] 원문 + 번역 (기본, 기존 v0.9.3 이중 자막과 동일)
+ * - [TRANSLATED_ONLY] 번역만
+ * - [ORIGINAL_ONLY] 원문만
+ *
+ * 인앱 자막 오버레이·플로팅 자막·외부 브라우저/앱 실시간 캡처가 모두 이 모드를 공유한다.
+ * 순수 Kotlin — JVM 단위 테스트 가능.
+ */
+enum class SubtitleDisplayMode(val label: String, val shortLabel: String) {
+    DUAL("원문+번역", "이중"),
+    TRANSLATED_ONLY("번역만", "번역"),
+    ORIGINAL_ONLY("원문만", "원문");
+
+    fun next(): SubtitleDisplayMode = entries[(ordinal + 1) % entries.size]
+
+    /** 이 모드에서 큰(주) 줄에 표시할 텍스트. 번역이 아직 비어 있으면 원문으로 폴백한다. */
+    fun primaryText(original: String, translated: String): String {
+        val picked = when (this) {
+            DUAL, TRANSLATED_ONLY -> translated.ifBlank { original }
+            ORIGINAL_ONLY -> original.ifBlank { translated }
+        }
+        return if (picked.isBlank()) "" else picked
+    }
+
+    /** 큰 줄 위에 작은 원문 줄을 따로 함께 보여줄지 — 이중 자막이고 원문·번역이 모두 있을 때만. */
+    fun shouldShowOriginalSubline(original: String, translated: String): Boolean =
+        this == DUAL && original.isNotBlank() && translated.isNotBlank()
+
+    companion object {
+        fun fromName(name: String?): SubtitleDisplayMode =
+            entries.firstOrNull { it.name == name } ?: DUAL
+
+        /** v0.9.3~v0.9.7 저장값(dualSubtitle: Boolean)을 3단계 모드로 이어받는다. */
+        fun fromLegacyDual(dual: Boolean): SubtitleDisplayMode =
+            if (dual) DUAL else TRANSLATED_ONLY
+    }
+}
+
+/**
  * v0.9.3 자막 스타일 커스터마이징 설정.
  *
- * - 이중 자막(원문 + 번역 동시 표시) 토글
+ * - v0.9.8 표시 모드(원문+번역 / 번역만 / 원문만)
  * - 글자 크기 배율(70% ~ 160%)
  * - 배경 투명도(0% ~ 100% → 배경 알파 0~255)
  * - 세로 위치(상단·중앙·하단)
@@ -33,8 +73,13 @@ data class SubtitleStyleConfig(
     val backgroundOpacity: Float = DEFAULT_BACKGROUND_OPACITY,
     val position: SubtitlePosition = SubtitlePosition.BOTTOM,
     val maxLines: Int = DEFAULT_MAX_LINES,
-    val dualSubtitle: Boolean = true
+    /** v0.9.8: 자막 표시 모드(기본 원문+번역). */
+    val displayMode: SubtitleDisplayMode = SubtitleDisplayMode.DUAL
 ) {
+    /** v0.9.3 호환: 이중 자막(원문+번역) 여부. */
+    val dualSubtitle: Boolean
+        get() = normalized().displayMode == SubtitleDisplayMode.DUAL
+
     /** 범위를 벗어난 값(NaN 포함)을 안전한 기본값으로 정규화한다. */
     fun normalized(): SubtitleStyleConfig = copy(
         fontScale = if (fontScale.isNaN()) DEFAULT_FONT_SCALE else fontScale.coerceIn(MIN_FONT_SCALE, MAX_FONT_SCALE),
@@ -71,14 +116,18 @@ data class SubtitleStyleConfig(
         SubtitlePosition.BOTTOM -> 0.08f
     }
 
-    /** 이중 자막이 꺼져 있으면 원문을 숨긴다(번역문만 표시). */
-    fun showOriginalLine(): Boolean = normalized().dualSubtitle
+    /** 번역만 모드가 아니면 원문을 표시한다(이중 자막 또는 원문만). */
+    fun showOriginalLine(): Boolean = normalized().displayMode != SubtitleDisplayMode.TRANSLATED_ONLY
 
     fun fontScaleLabel(): String = "${(normalized().fontScale * 100f).roundToInt()}%"
     fun backgroundLabel(): String = "${(normalized().backgroundOpacity * 100f).roundToInt()}%"
     fun positionLabel(): String = position.label
     fun maxLinesLabel(): String = "${normalized().maxLines}줄"
-    fun dualLabel(): String = if (normalized().dualSubtitle) "원문+번역" else "번역만"
+
+    /** v0.9.8: 현재 표시 모드 라벨("원문+번역" / "번역만" / "원문만"). 이전 이름(dualLabel) 호환. */
+    fun dualLabel(): String = normalized().displayMode.label
+
+    fun displayModeLabel(): String = normalized().displayMode.label
 
     companion object {
         const val MIN_FONT_SCALE = 0.7f
@@ -132,17 +181,52 @@ object SubtitleStylePrefs {
     private const val KEY_POSITION = "position"
     private const val KEY_MAX_LINES = "max_lines"
     private const val KEY_DUAL = "dual_subtitle"
+    // v0.9.8: 3단계 표시 모드(DUAL / TRANSLATED_ONLY / ORIGINAL_ONLY) — 단일 저장소.
+    private const val KEY_DISPLAY_MODE = "display_mode"
     // v0.9.6: 문맥 이어 번역 ON/OFF (기본 ON)
     private const val KEY_SENTENCE_CONTEXT = "sentence_context_enabled"
 
+    // v0.9.8: 플로팅 자막창 버튼 등 다른 화면에서 바뀐 스타일을 ViewModel 에 즉시 알린다.
+    private val listeners = CopyOnWriteArraySet<(SubtitleStyleConfig) -> Unit>()
+
+    fun addListener(listener: (SubtitleStyleConfig) -> Unit) {
+        listeners.add(listener)
+    }
+
+    fun removeListener(listener: (SubtitleStyleConfig) -> Unit) {
+        listeners.remove(listener)
+    }
+
+    private fun notifyChanged(config: SubtitleStyleConfig) {
+        for (l in listeners) {
+            try {
+                l(config)
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    /** v0.9.8: 표시 모드가 이 저장소('splayer_style')에 이미 저장돼 있는지(레거시 dual 포함). */
+    fun hasStoredDisplayMode(context: Context): Boolean {
+        val p = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        return p.contains(KEY_DISPLAY_MODE) || p.contains(KEY_DUAL)
+    }
+
     fun load(context: Context): SubtitleStyleConfig {
         val p = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val mode = when {
+            p.contains(KEY_DISPLAY_MODE) ->
+                SubtitleDisplayMode.fromName(p.getString(KEY_DISPLAY_MODE, SubtitleDisplayMode.DUAL.name))
+            p.contains(KEY_DUAL) ->
+                SubtitleDisplayMode.fromLegacyDual(p.getBoolean(KEY_DUAL, true))
+            else -> SubtitleDisplayMode.DUAL
+        }
         val cfg = SubtitleStyleConfig(
             fontScale = p.getFloat(KEY_FONT_SCALE, SubtitleStyleConfig.DEFAULT_FONT_SCALE),
             backgroundOpacity = p.getFloat(KEY_BG_OPACITY, SubtitleStyleConfig.DEFAULT_BACKGROUND_OPACITY),
             position = SubtitlePosition.fromName(p.getString(KEY_POSITION, SubtitlePosition.BOTTOM.name)),
             maxLines = p.getInt(KEY_MAX_LINES, SubtitleStyleConfig.DEFAULT_MAX_LINES),
-            dualSubtitle = p.getBoolean(KEY_DUAL, true)
+            displayMode = mode
         )
         return cfg.normalized()
     }
@@ -154,8 +238,11 @@ object SubtitleStylePrefs {
             .putFloat(KEY_BG_OPACITY, c.backgroundOpacity)
             .putString(KEY_POSITION, c.position.name)
             .putInt(KEY_MAX_LINES, c.maxLines)
-            .putBoolean(KEY_DUAL, c.dualSubtitle)
+            .putString(KEY_DISPLAY_MODE, c.displayMode.name)
+            // 구버전 호환용 이중 자막 불리언도 함께 기록한다.
+            .putBoolean(KEY_DUAL, c.displayMode == SubtitleDisplayMode.DUAL)
             .apply()
+        notifyChanged(c)
         return c
     }
 

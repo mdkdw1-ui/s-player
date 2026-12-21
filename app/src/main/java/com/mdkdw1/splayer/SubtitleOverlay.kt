@@ -35,6 +35,7 @@ import androidx.compose.ui.unit.sp
  * 앱 내 플레이어(STT/번역 자막) 오버레이.
  * v0.8.4: 하단 그라디언트 스크림 + 다크 글래스 패널 + 텍스트 그림자로 어떤 영상 배경에서도 가독성 확보.
  * v0.9.3: 자막 스타일(이중 자막 토글·글자 크기·배경 투명도·세로 위치·최대 줄 수) 반영.
+ * v0.9.8: 3단계 자막 표시 모드(원문+번역 / 번역만 / 원문만) 반영.
  */
 @Composable
 fun SubtitleOverlay(
@@ -45,10 +46,15 @@ fun SubtitleOverlay(
     if (cue.original.isBlank() && cue.translated.isBlank()) return
 
     val st = style.normalized()
-    val mainText = cue.translated.ifBlank { cue.original }
-    // v0.9.3: 이중 자막 토글이 켜져 있고 원문/번역이 모두 있을 때만 원문 줄을 함께 표시
-    val showOriginal = st.dualSubtitle && cue.translated.isNotBlank() && cue.original.isNotBlank()
-    val showTranslatedOnly = cue.translated.isNotBlank() && cue.original.isBlank()
+    val mode = st.displayMode
+    // v0.9.8: 표시 모드에 따라 주 줄 텍스트를 고른다.
+    //  - 원문+번역 / 번역만 → 번역(아직 비면 원문 폴백)
+    //  - 원문만 → 원문(비면 번역 폴백)
+    val mainText = mode.primaryText(cue.original, cue.translated)
+    // v0.9.8: 이중 자막 모드이고 원문/번역이 모두 있을 때만 원문 줄을 위에 함께 표시한다.
+    val showOriginal = mode.shouldShowOriginalSubline(cue.original, cue.translated)
+    val showTranslatedOnly = mode != SubtitleDisplayMode.ORIGINAL_ONLY &&
+        cue.translated.isNotBlank() && cue.original.isBlank()
 
     // partial 이면 배경/글자 살짝 낮춤, final 이면 진하게. v0.9.3 배경 알파는 스타일 설정값 사용.
     val bgAlpha = st.backgroundAlpha()
