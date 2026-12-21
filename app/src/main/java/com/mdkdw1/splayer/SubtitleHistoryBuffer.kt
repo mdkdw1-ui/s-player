@@ -35,6 +35,23 @@ class SubtitleHistoryBuffer(private val capacity: Int = DEFAULT_CAPACITY) {
         return true
     }
 
+    /**
+     * v0.9.6: 문맥 이어 번역으로 합쳐진 문장으로 직전 확정 문장을 교체한다.
+     * 앞 발화와 이어 붙인 전체 문장이 새 확정 문장이 되므로 중복 줄이 쌓이지 않는다.
+     * @return 실제로 교체/추가되었으면 true
+     */
+    fun replaceLast(text: String): Boolean {
+        val norm = normalizeText(text)
+        if (norm.isEmpty()) return false
+        if (buffer.isEmpty()) {
+            buffer.addLast(norm)
+            return true
+        }
+        if (buffer.lastOrNull() == norm) return true
+        buffer[buffer.size - 1] = norm
+        return true
+    }
+
     /** 가장 최근 확정 문장. */
     fun latest(): String? = buffer.lastOrNull()
 
@@ -54,10 +71,12 @@ class SubtitleHistoryBuffer(private val capacity: Int = DEFAULT_CAPACITY) {
      * - isFinal=true: 이 문장을 히스토리에 확정 추가한 뒤 그 직전 확정 문장을 반환.
      * - isFinal=false(중간 인식): 히스토리는 그대로 두고, 마지막 확정 문장이 현재 문장과 다르면 그 문장을 반환.
      */
-    fun contextFor(text: String, isFinal: Boolean): String? {
+    fun contextFor(text: String, isFinal: Boolean, replacesPrevious: Boolean = false): String? {
         val norm = normalizeText(text)
         if (norm.isEmpty()) return latest()
-        if (isFinal) push(norm)
+        if (isFinal) {
+            if (replacesPrevious) replaceLast(norm) else push(norm)
+        }
         return if (latest() == norm) previous() else latest()
     }
 

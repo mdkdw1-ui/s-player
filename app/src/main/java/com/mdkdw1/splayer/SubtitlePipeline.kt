@@ -28,7 +28,9 @@ object SubtitlePipeline {
         val startMs: Long,
         val endMs: Long,
         val original: String,
-        val translated: String
+        val translated: String,
+        /** v0.9.6: 문맥 이어 번역으로 직전 세그먼트를 합쳐 보정한 결과인지(대본/타임라인에서 직전 줄과 교체). */
+        val mergedFromPrevious: Boolean = false
     )
 
     data class Progress(

@@ -18,8 +18,8 @@ android {
         applicationId = "com.mdkdw1.splayer"
         minSdk = 24
         targetSdk = 34
-        versionCode = 23
-        versionName = "0.9.5"
+        versionCode = 24
+        versionName = "0.9.6"
 
         // Groq API 키 (GitHub Secret 에서 주입)
         buildConfigField(

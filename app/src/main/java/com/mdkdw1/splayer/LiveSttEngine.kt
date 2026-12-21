@@ -58,7 +58,20 @@ class LiveSttEngine(
     private val senseVoiceTranscribe: (suspend (samples16k: FloatArray, language: String) -> PcmSttResult)? = null,
     private val sttModeProvider: () -> SttEngineMode = { SttEngineMode.AUTO },
     private val vadHintFactory: (() -> SpeechHint?)? = null,
-    private val onSegment: (original: String, translated: String) -> Unit = { _, _ -> }
+    /** v0.9.6: 합쳐진 문맥 보정 결과면 mergedFromPrevious=true 로 알린다. */
+    private val onSegment: (original: String, translated: String, mergedFromPrevious: Boolean) -> Unit = { _, _, _ -> },
+    /** v0.9.6: 문맥 이어 번역(미완결 문장 + 다음 발화 합쳐 재번역) ON/OFF 공급자. */
+    private val sentenceContextEnabled: () -> Boolean = { true },
+    /** 번역 함수(테스트 주입용; 기본은 TexTra → Google 폴백). */
+    private val translateFn: suspend (text: String, target: String, source: String) -> String = { text, target, source ->
+        Translator.translate(text, target, source)
+    },
+    /** 시각 공급자(테스트 주입용). */
+    private val clock: () -> Long = System::currentTimeMillis,
+    /** 테스트 주입용 Groq 호출(없으면 실제 HTTP). */
+    private val groqTranscribe: (suspend (wavBytes: ByteArray, language: String, apiKey: String) -> PcmSttResult)? = null,
+    /** Groq API 키 공급자(테스트 주입용). */
+    private val apiKeyProvider: () -> String = { BuildConfig.GROQ_API_KEY }
 ) {
     companion object {
         private const val TAG = "LiveSttEngine"
@@ -92,7 +105,9 @@ class LiveSttEngine(
         val seq: Long,
         val original: String,
         val actualSource: String,
-        val targetLang: String
+        val targetLang: String,
+        /** v0.9.6: 발화가 도착(인식 완료)한 시각 — 문맥 이어 번역 시간 창 판단용. */
+        val arrivedAtMs: Long = 0L
     )
 
     // 고배속에서 밀린 발화는 오래된 것부터 버리고, 최대 대기 시간을 넘긴 발화는 건너뛴다.
@@ -105,6 +120,9 @@ class LiveSttEngine(
     /** 자막 원문마다 부여하는 단조 증가 순서 번호 — 늦은 번역 결과를 가려내는 데 쓴다. */
     private val sequence = AtomicLong(0L)
     private val latestSeq = AtomicLong(0L)
+
+    /** v0.9.6: 직전 미완결 문장을 기억해 다음 발화와 합쳐 번역 보정한다. */
+    private val sentenceTracker = SentenceContextTracker()
 
     // 오디오 캡처 직후(VAD 전) 저볼륨 증폭 + 1.0x 타임라인으로 되돌리는 스트리밍 타임 스트레처
     private val agc = LowVolumeAgc()
@@ -268,6 +286,7 @@ class LiveSttEngine(
         translationQueue.clear()
         sequence.set(0L)
         latestSeq.set(0L)
+        sentenceTracker.clear()
         if (idleWaiting) {
             idleWaiting = false
             try {
@@ -344,7 +363,7 @@ class LiveSttEngine(
             result = callOfflineSenseVoice(offlineFn!!, item.samples, srcLang)
             usedOffline = result is PcmSttResult.Success
         } else {
-            val apiKey = BuildConfig.GROQ_API_KEY
+            val apiKey = apiKeyProvider()
             if (apiKey.isBlank() && offlineFn == null) {
                 LogBus.log(TAG, "GROQ_API_KEY 미설정")
                 return
@@ -359,7 +378,7 @@ class LiveSttEngine(
                     LogBus.log(TAG, "WAV 인코딩 실패: ${e.message}")
                     return
                 }
-                callGroqWhisper(wavBytes, srcLang, apiKey, abortForOffline = offlineFn != null)
+                callGroq(wavBytes, srcLang, apiKey, abortForOffline = offlineFn != null)
             }
             when {
                 groq is PcmSttResult.Success -> result = groq
@@ -409,7 +428,9 @@ class LiveSttEngine(
 
         // 번역(TexTra 우선 → Google 폴백)은 별도 루프로 넘기고 워커는 곧바로 다음 발화 STT 로 간다.
         val actualSource = SubtitleTextUtils.resolveSourceLang(srcLang, stt.language)
-        val dropped = translationQueue.offer(TranslationJob(gen, seq, cleaned, actualSource, tgtLang))
+        val dropped = translationQueue.offer(
+            TranslationJob(gen, seq, cleaned, actualSource, tgtLang, arrivedAtMs = clock())
+        )
         if (dropped > 0) {
             LogBus.log(TAG, "번역 큐 포화 — 오래된 번역 ${dropped}건 생략")
         }
@@ -459,34 +480,77 @@ class LiveSttEngine(
 
     private suspend fun processTranslation(job: TranslationJob) {
         if (!isCurrentGen(job.generation)) return
+
+        // v0.9.6: 직전 미완결 문장이 시간 창·언어·길이·sequence 조건을 만족하면 이어 붙여 전체 문장으로 번역한다.
+        val ctxEnabled = try {
+            sentenceContextEnabled()
+        } catch (_: Throwable) {
+            true
+        }
+        val merge = if (ctxEnabled) {
+            sentenceTracker.tryMerge(
+                nextText = job.original,
+                nextLanguage = job.actualSource,
+                nextSeq = job.seq,
+                nextGeneration = job.generation,
+                nextArrivedAtMs = job.arrivedAtMs,
+                nextStartMs = 0L,
+                nextEndMs = 0L
+            )
+        } else {
+            sentenceTracker.clear()
+            null
+        }
+        val sourceText = merge?.combinedText ?: job.original
+
         val translated = if (job.actualSource != "auto" && job.actualSource == job.targetLang) {
-            job.original
+            sourceText
         } else {
             try {
-                Translator.translate(job.original, job.targetLang, job.actualSource).ifBlank { job.original }
+                translateFn(sourceText, job.targetLang, job.actualSource).ifBlank { sourceText }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
                 LogBus.log(TAG, "번역 실패(원문 유지): ${e.message}")
-                job.original
+                sourceText
             }
         }
         if (!isCurrentGen(job.generation)) return
 
         // 이전 발화의 늦은 번역 결과는 최신 원문 자막을 덮어쓰지 않는다.
         if (latestSeq.get() == job.seq) {
-            safeOnResult(job.original, translated, true)
+            safeOnResult(sourceText, translated, true)
             if (FloatingSubtitleService.isRunning) {
                 try {
-                    FloatingSubtitleService.updateCue(job.original, translated, isFinal = true)
+                    FloatingSubtitleService.updateCue(
+                        sourceText,
+                        translated,
+                        isFinal = true,
+                        replacesPrevious = merge != null
+                    )
                 } catch (_: Throwable) {
                 }
             }
         }
-        // 대본에는 늦게 끝난 번역도 순서대로 남긴다.
+        // 대본에는 늦게 끝난 번역도 순서대로 남긴다. 합쳐진 결과는 직전 줄을 교체하도록 알린다.
         try {
-            onSegment(job.original, translated)
+            onSegment(sourceText, translated, merge != null)
         } catch (_: Throwable) {
+        }
+
+        // 다음 발화와 이어 붙일 수 있도록 현재 문장(합쳐진 문장 포함)을 기억한다.
+        if (ctxEnabled) {
+            sentenceTracker.rememberCompleted(
+                text = sourceText,
+                language = job.actualSource,
+                seq = job.seq,
+                generation = job.generation,
+                arrivedAtMs = job.arrivedAtMs,
+                startMs = 0L,
+                endMs = 0L
+            )
+        } else {
+            sentenceTracker.clear()
         }
     }
 
@@ -495,6 +559,26 @@ class LiveSttEngine(
             onResult(original, translated, isFinal)
         } catch (_: Throwable) {
         }
+    }
+
+    /** v0.9.6: 테스트 주입 Groq 호출이 있으면 그것을 쓰고, 없으면 실제 Groq HTTP 로 호출한다. */
+    private suspend fun callGroq(
+        wavBytes: ByteArray,
+        language: String,
+        apiKey: String,
+        abortForOffline: Boolean
+    ): PcmSttResult {
+        val injected = groqTranscribe
+        if (injected != null) {
+            return try {
+                injected(wavBytes, language, apiKey)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                PcmSttResult.NetworkError(e.message ?: e.javaClass.simpleName)
+            }
+        }
+        return callGroqWhisper(wavBytes, language, apiKey, abortForOffline)
     }
 
     /**

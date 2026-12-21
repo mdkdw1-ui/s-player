@@ -21,7 +21,9 @@ class TranslationPipeline(
     private val senseVoiceTranscribe: (suspend (samples16k: FloatArray, language: String) -> PcmSttResult)? = null,
     private val sttModeProvider: () -> SttEngineMode = { SttEngineMode.AUTO },
     private val vadHintFactory: (() -> SpeechHint?)? = null,
-    private val onSegment: (original: String, translated: String) -> Unit = { _, _ -> },
+    /** v0.9.6: 문맥 이어 번역 ON/OFF 공급자. */
+    private val sentenceContextEnabled: () -> Boolean = { true },
+    private val onSegment: (original: String, translated: String, mergedFromPrevious: Boolean) -> Unit = { _, _, _ -> },
     private val onResult: (original: String, translated: String, isFinal: Boolean) -> Unit
 ) {
     private val engine = LiveSttEngine(
@@ -32,7 +34,8 @@ class TranslationPipeline(
         senseVoiceTranscribe = senseVoiceTranscribe,
         sttModeProvider = sttModeProvider,
         vadHintFactory = vadHintFactory,
-        onSegment = onSegment
+        onSegment = onSegment,
+        sentenceContextEnabled = sentenceContextEnabled
     )
 
     init {

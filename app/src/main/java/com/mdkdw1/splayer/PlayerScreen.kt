@@ -106,6 +106,7 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
     // v0.9.5: 스트림 요청 컨텍스트(Referer/Origin/UA) · 내장 브라우저 광고 차단 ON/OFF
     val streamRequestContext by vm.streamRequestContext.collectAsState()
     val adBlockEnabled by vm.adBlockEnabled.collectAsState()
+    val sentenceContextEnabled by vm.sentenceContextEnabled.collectAsState()
 
     // v0.8.9: 무음/로컬 모드에서 실시간 자막 파이프라인이 작동 중임을 보여주는 상태 배지 문구
     val liveStatusText = if (pcmLiveEnabled || liveCaption.active) {
@@ -357,6 +358,15 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                         DropdownMenuItem(
                             text = { Text(if (adBlockEnabled) "🛡️ 광고차단 ON (누르면 끄기)" else "🛡️ 광고차단 OFF (누르면 켜기)") },
                             onClick = { vm.toggleAdBlock(); moreMenuOpen = false }
+                        )
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    if (sentenceContextEnabled) "🔗 문맥 이어 번역 ON (누르면 끄기)"
+                                    else "🔗 문맥 이어 번역 OFF (누르면 켜기)"
+                                )
+                            },
+                            onClick = { vm.toggleSentenceContext(); moreMenuOpen = false }
                         )
                         DropdownMenuItem(
                             text = { Text("언어: ${modelStatus.language.displayName}") },
@@ -965,6 +975,7 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
         if (WebLayoutPolicy.showExpandedControls(webMode, webToolsExpanded, sttPanelOpen)) {
             SubtitleStyleCard(
                 style = subtitleStyle,
+                sentenceContextEnabled = sentenceContextEnabled,
                 onFontScale = { vm.setSubtitleFontScale(it) },
                 onCycleFontScale = { vm.cycleSubtitleFontScale() },
                 onBackgroundOpacity = { vm.setSubtitleBackgroundOpacity(it) },
@@ -972,6 +983,7 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                 onCyclePosition = { vm.cycleSubtitlePosition() },
                 onCycleMaxLines = { vm.cycleSubtitleMaxLines() },
                 onToggleDual = { vm.toggleDualSubtitle() },
+                onToggleSentenceContext = { vm.toggleSentenceContext() },
                 onReset = { vm.resetSubtitleStyle() },
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)
             )
@@ -1164,6 +1176,14 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                     selected = adBlockEnabled,
                     onClick = { vm.toggleAdBlock() },
                     label = if (adBlockEnabled) "🛡️ 광고차단 ON" else "🛡️ 광고차단 OFF",
+                    fontSize = 11,
+                    height = 30.dp
+                )
+                // v0.9.6: 문맥 이어 번역 ON/OFF 칩
+                GlassSelectChip(
+                    selected = sentenceContextEnabled,
+                    onClick = { vm.toggleSentenceContext() },
+                    label = if (sentenceContextEnabled) "🔗 문맥이어 ON" else "🔗 문맥이어 OFF",
                     fontSize = 11,
                     height = 30.dp
                 )
@@ -1390,7 +1410,8 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                     translated = currentLiveCue.translated,
                     nextPreview = nextLiveCue?.translated?.ifBlank { nextLiveCue.original },
                     playbackSpeed = speed,
-                    isFinal = true
+                    isFinal = true,
+                    replacesPrevious = currentLiveCue.mergedFromPrevious
                 )
             }
         }
@@ -1546,6 +1567,7 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                                 subtitleStyle = subtitleStyle,
                                 onDuration = { vm.onDurationChanged(it) },
                                 onSavePosition = { pos, dur -> vm.saveCurrentPlaybackPosition(safeVideoUrl, pos, dur) },
+                                onSeek = { vm.onPlaybackSeek() },
                                 modifier = Modifier.fillMaxSize()
                             )
                         } else {
@@ -1929,6 +1951,7 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                 Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
                     SubtitleStyleControls(
                         style = subtitleStyle,
+                        sentenceContextEnabled = sentenceContextEnabled,
                         onFontScale = { vm.setSubtitleFontScale(it) },
                         onCycleFontScale = { vm.cycleSubtitleFontScale() },
                         onBackgroundOpacity = { vm.setSubtitleBackgroundOpacity(it) },
@@ -1936,6 +1959,7 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                         onCyclePosition = { vm.cycleSubtitlePosition() },
                         onCycleMaxLines = { vm.cycleSubtitleMaxLines() },
                         onToggleDual = { vm.toggleDualSubtitle() },
+                        onToggleSentenceContext = { vm.toggleSentenceContext() },
                         onReset = { vm.resetSubtitleStyle() }
                     )
                 }
@@ -2051,6 +2075,7 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
 @Composable
 private fun SubtitleStyleControls(
     style: SubtitleStyleConfig,
+    sentenceContextEnabled: Boolean = true,
     onFontScale: (Float) -> Unit,
     onCycleFontScale: () -> Unit,
     onBackgroundOpacity: (Float) -> Unit,
@@ -2058,10 +2083,11 @@ private fun SubtitleStyleControls(
     onCyclePosition: () -> Unit,
     onCycleMaxLines: () -> Unit,
     onToggleDual: () -> Unit,
+    onToggleSentenceContext: () -> Unit = {},
     onReset: () -> Unit
 ) {
     val st = style.normalized()
-    // 1줄: 이중 자막 토글 · 위치 · 줄 수
+    // 1줄: 이중 자막 토글 · 문맥 이어 번역 · 위치 · 줄 수
     Row(
         modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -2071,6 +2097,13 @@ private fun SubtitleStyleControls(
             selected = st.dualSubtitle,
             onClick = onToggleDual,
             label = if (st.dualSubtitle) "🔤 원문+번역" else "🔤 번역만",
+            fontSize = 10,
+            height = 30.dp
+        )
+        GlassSelectChip(
+            selected = sentenceContextEnabled,
+            onClick = onToggleSentenceContext,
+            label = if (sentenceContextEnabled) "🔗 문맥 이어 번역 ON" else "🔗 문맥 이어 번역 OFF",
             fontSize = 10,
             height = 30.dp
         )
@@ -2149,6 +2182,7 @@ private fun SubtitleStyleControls(
 @Composable
 private fun SubtitleStyleCard(
     style: SubtitleStyleConfig,
+    sentenceContextEnabled: Boolean = true,
     onFontScale: (Float) -> Unit,
     onCycleFontScale: () -> Unit,
     onBackgroundOpacity: (Float) -> Unit,
@@ -2156,6 +2190,7 @@ private fun SubtitleStyleCard(
     onCyclePosition: () -> Unit,
     onCycleMaxLines: () -> Unit,
     onToggleDual: () -> Unit,
+    onToggleSentenceContext: () -> Unit = {},
     onReset: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -2182,6 +2217,7 @@ private fun SubtitleStyleCard(
         GradientDivider(modifier = Modifier.padding(bottom = 6.dp))
         SubtitleStyleControls(
             style = style,
+            sentenceContextEnabled = sentenceContextEnabled,
             onFontScale = onFontScale,
             onCycleFontScale = onCycleFontScale,
             onBackgroundOpacity = onBackgroundOpacity,
@@ -2189,6 +2225,7 @@ private fun SubtitleStyleCard(
             onCyclePosition = onCyclePosition,
             onCycleMaxLines = onCycleMaxLines,
             onToggleDual = onToggleDual,
+            onToggleSentenceContext = onToggleSentenceContext,
             onReset = onReset
         )
     }

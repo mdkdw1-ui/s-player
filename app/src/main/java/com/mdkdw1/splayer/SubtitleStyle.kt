@@ -132,6 +132,8 @@ object SubtitleStylePrefs {
     private const val KEY_POSITION = "position"
     private const val KEY_MAX_LINES = "max_lines"
     private const val KEY_DUAL = "dual_subtitle"
+    // v0.9.6: 문맥 이어 번역 ON/OFF (기본 ON)
+    private const val KEY_SENTENCE_CONTEXT = "sentence_context_enabled"
 
     fun load(context: Context): SubtitleStyleConfig {
         val p = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -155,5 +157,16 @@ object SubtitleStylePrefs {
             .putBoolean(KEY_DUAL, c.dualSubtitle)
             .apply()
         return c
+    }
+
+    /** v0.9.6: 문맥 이어 번역(미완결 문장 + 다음 발화를 합쳐 재번역) ON/OFF — 기본값 true. */
+    fun isSentenceContextEnabled(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_SENTENCE_CONTEXT, true)
+
+    fun setSentenceContextEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY_SENTENCE_CONTEXT, enabled)
+            .apply()
     }
 }

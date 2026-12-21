@@ -55,7 +55,9 @@ class FloatingSubtitleService : Service() {
         val translated: String,
         val nextPreview: String?,
         val playbackSpeed: Float,
-        val isFinal: Boolean
+        val isFinal: Boolean,
+        /** v0.9.6: 문맥 이어 번역으로 합쳐진 결과 — 히스토리의 직전 확정 줄을 교체한다. */
+        val replacesPrevious: Boolean = false
     )
 
     companion object {
@@ -186,9 +188,10 @@ class FloatingSubtitleService : Service() {
             translated: String,
             nextPreview: String? = null,
             playbackSpeed: Float = 1.0f,
-            isFinal: Boolean = true
+            isFinal: Boolean = true,
+            replacesPrevious: Boolean = false
         ) {
-            val cue = PendingCue(original, translated, nextPreview, playbackSpeed, isFinal)
+            val cue = PendingCue(original, translated, nextPreview, playbackSpeed, isFinal, replacesPrevious)
             pendingCue = cue
             instance?.postUpdate(cue)
         }
@@ -1068,8 +1071,8 @@ class FloatingSubtitleService : Service() {
      * 흐릿한 이전 문맥 줄(↳ …)로 위에 잠시 보여 준다. 중간 인식(isFinal=false) 중에는
      * 히스토리를 바꾸지 않고 직전 확정 문장을 문맥 줄로 유지한다.
      */
-    private fun updateContextLine(translated: String, isFinal: Boolean) {
-        lastContextText = historyBuffer.contextFor(translated, isFinal)
+    private fun updateContextLine(translated: String, isFinal: Boolean, replacesPrevious: Boolean = false) {
+        lastContextText = historyBuffer.contextFor(translated, isFinal, replacesPrevious)
         showContextLine(lastContextText)
     }
 
@@ -1116,7 +1119,7 @@ class FloatingSubtitleService : Service() {
                 }
 
                 applyDisplayMode()
-                updateContextLine(trans, cue.isFinal)
+                updateContextLine(trans, cue.isFinal, cue.replacesPrevious)
             } catch (e: Exception) {
                 LogBus.log(TAG, "자막 갱신 예외(무시): ${e.message}")
             }

@@ -92,6 +92,8 @@ fun ExoPlayerBox(
     onDuration: ((Long) -> Unit)? = null,
     /** v0.9.3: 재생 위치 저장 콜백(주기적 + dispose 시). */
     onSavePosition: ((Long, Long) -> Unit)? = null,
+    /** v0.9.6: 재생 위치가 크게 점프(사용자 시크)했을 때 알림 — 대기 중인 문맥 초기화용. */
+    onSeek: ((Long) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -101,6 +103,8 @@ fun ExoPlayerBox(
     // (볼륨 0 이어도 AudioProcessor 로 들어오는 원본 PCM 은 그대로 들어온다.)
     val pcmSamplesState = rememberUpdatedState(onPcmSamples16k)
     val pcmActiveState = rememberUpdatedState(onPcmCaptureActive)
+    val seekCallbackState = rememberUpdatedState(onSeek)
+    val speedState = rememberUpdatedState(speed)
     val pcmTap = remember {
         ExoPcmAudioTap(onSamples16k = { samples, length -> pcmSamplesState.value?.invoke(samples, length) })
     }
@@ -468,9 +472,27 @@ fun ExoPlayerBox(
     LaunchedEffect(player) {
         var lastDurationMs = -1L
         var lastSavedMs = -1L
+        var lastPollPosMs = -1L
+        var lastPollAtMs = 0L
         while (true) {
             try {
                 val pos = player.currentPosition
+                val nowRealtimeMs = android.os.SystemClock.elapsedRealtime()
+                // v0.9.6: 경과 시간과 배속으로 설명되지 않는 큰 위치 점프 = 사용자 시크 → 문맥 초기화 알림
+                if (lastPollPosMs >= 0L) {
+                    val elapsed = (nowRealtimeMs - lastPollAtMs).coerceAtLeast(0L)
+                    val expectedMax = (elapsed * speedState.value.coerceAtLeast(1f)).toLong() + 800L
+                    val delta = kotlin.math.abs(pos - lastPollPosMs)
+                    if (delta > maxOf(1_500L, expectedMax)) {
+                        try {
+                            seekCallbackState.value?.invoke(pos)
+                        } catch (_: Throwable) {
+                        }
+                        LogBus.log("ExoPlayer", "시크 감지 → 문맥 초기화 (${pos}ms)")
+                    }
+                }
+                lastPollPosMs = pos
+                lastPollAtMs = nowRealtimeMs
                 positionCallback?.invoke(pos)
                 val durRaw = try { player.duration } catch (_: Throwable) { C.TIME_UNSET }
                 val dur = if (durRaw == C.TIME_UNSET || durRaw < 0L) 0L else durRaw

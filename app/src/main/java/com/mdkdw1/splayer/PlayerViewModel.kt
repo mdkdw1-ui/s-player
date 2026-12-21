@@ -166,6 +166,10 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     private val _adBlockEnabled = MutableStateFlow(true)
     val adBlockEnabled: StateFlow<Boolean> = _adBlockEnabled
 
+    // v0.9.6: 문맥 이어 번역 ON/OFF (기본 ON) — 미완결 문장 + 다음 발화를 합쳐 재번역
+    private val _sentenceContextEnabled = MutableStateFlow(true)
+    val sentenceContextEnabled: StateFlow<Boolean> = _sentenceContextEnabled
+
     // v0.9.0: 분리 오디오 전용 스트림 URL (/a/, a1.mp4, .m4a 등). 비디오와 페어링해 합쳐 재생한다.
     private val _detectedAudioUrl = MutableStateFlow<String?>(null)
     val detectedAudioUrl: StateFlow<String?> = _detectedAudioUrl
@@ -296,6 +300,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             _pipEnabled.value = WebPrefs.isPipEnabled(app)
             _backgroundAudioEnabled.value = WebPrefs.isBackgroundAudioEnabled(app)
             _adBlockEnabled.value = WebPrefs.isAdBlockEnabled(app)
+            _sentenceContextEnabled.value = SubtitleStylePrefs.isSentenceContextEnabled(app)
         } catch (t: Throwable) {
             LogBus.log("VM", "v0.9.3 설정 복원 실패: ${t.message ?: t.javaClass.simpleName}")
         }
@@ -353,7 +358,8 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                 SenseVoiceRuntime.transcribe(getApplication(), samples, lang)
             },
             sttModeProvider = { _senseVoice.value.mode },
-            vadHintFactory = { SileroVadHint.createIfAvailable(getApplication()) }
+            vadHintFactory = { SileroVadHint.createIfAvailable(getApplication()) },
+            sentenceContextEnabled = { _sentenceContextEnabled.value }
         )
         pcmEngine = engine
         if (wasActive) {
@@ -674,17 +680,27 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun addSegment(seg: SubtitlePipeline.Segment) {
         synchronized(segmentBuffer) {
-            val sorted = SubtitleTextUtils.insertSegmentSorted(segmentBuffer, seg)
-            segmentBuffer.clear()
-            segmentBuffer.addAll(sorted)
+            // v0.9.6: 문맥 이어 번역으로 합쳐진 세그먼트는 직전 줄을 교체해 중복 줄을 남기지 않는다.
+            val mergedIdx = if (seg.mergedFromPrevious) {
+                segmentBuffer.indexOfLast { it.startMs == seg.startMs }
+            } else {
+                -1
+            }
+            if (mergedIdx >= 0) {
+                segmentBuffer[mergedIdx] = seg
+            } else {
+                val sorted = SubtitleTextUtils.insertSegmentSorted(segmentBuffer, seg)
+                segmentBuffer.clear()
+                segmentBuffer.addAll(sorted)
+            }
             val now = System.currentTimeMillis()
-            if (now - lastEmitAt > emitThrottleMs) {
+            if (mergedIdx >= 0 || now - lastEmitAt > emitThrottleMs) {
                 lastEmitAt = now
                 _sttState.update { it.copy(segments = segmentBuffer.toList()) }
             }
         }
         // v0.9.3: 실시간 자막 타임라인(대본)에도 기록
-        recordTranscript(seg.original, seg.translated, seg.startMs, seg.endMs)
+        recordTranscript(seg.original, seg.translated, seg.startMs, seg.endMs, seg.mergedFromPrevious)
     }
 
     private fun flushSegments() {
@@ -762,15 +778,28 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
     fun appendSubtitleSegment(seg: SubtitlePipeline.Segment) {
         // 병렬 청크 콜백이 순서와 무관하게 도착할 수 있어 시작 시간 순서를 유지한다.
-        _subtitleTrack.update { track -> SubtitleTextUtils.insertSegmentSorted(track, seg) }
+        _subtitleTrack.update { track ->
+            if (seg.mergedFromPrevious) {
+                val idx = track.indexOfLast { it.startMs == seg.startMs }
+                if (idx >= 0) track.toMutableList().also { it[idx] = seg } else SubtitleTextUtils.insertSegmentSorted(track, seg)
+            } else {
+                SubtitleTextUtils.insertSegmentSorted(track, seg)
+            }
+        }
         // v0.9.3: 실시간 자막 타임라인(대본)에도 기록(TranscriptSession 이 중복을 병합)
-        recordTranscript(seg.original, seg.translated, seg.startMs, seg.endMs)
+        recordTranscript(seg.original, seg.translated, seg.startMs, seg.endMs, seg.mergedFromPrevious)
     }
 
     // ============ v0.9.3: 대본(타임라인) 기록 · 내보내기 ============
-    private fun recordTranscript(original: String, translated: String, startMs: Long, endMs: Long) {
+    private fun recordTranscript(
+        original: String,
+        translated: String,
+        startMs: Long,
+        endMs: Long,
+        replacesPrevious: Boolean = false
+    ) {
         try {
-            if (transcriptSession.add(original, translated, startMs, endMs)) {
+            if (transcriptSession.add(original, translated, startMs, endMs, replacesPrevious)) {
                 _transcriptEntries.value = transcriptSession.snapshot()
             }
         } catch (t: Throwable) {
@@ -779,7 +808,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** 외부 캡처/JS 자막 파이프라인은 재생 위치가 없을 수 있어 세션 커서로 타임라인을 만든다. */
-    private fun recordPipelineTranscript(original: String, translated: String) {
+    private fun recordPipelineTranscript(original: String, translated: String, mergedFromPrevious: Boolean = false) {
         val pos = if (_mode.value == PlayerMode.LOCAL && _playbackPositionMs.value > 0L) {
             _playbackPositionMs.value
         } else {
@@ -788,7 +817,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         val start = maxOf(pos, 0L)
         val end = start + 2500L
         pipelineTranscriptCursorMs = end
-        recordTranscript(original, translated, start, end)
+        recordTranscript(original, translated, start, end, mergedFromPrevious)
     }
 
     fun clearTranscript() {
@@ -1251,6 +1280,26 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         setAdBlockEnabled(!_adBlockEnabled.value)
     }
 
+    // ============ v0.9.6: 문맥 이어 번역 ON/OFF ============
+    fun setSentenceContextEnabled(enabled: Boolean) {
+        val app = getApplication<Application>()
+        SubtitleStylePrefs.setSentenceContextEnabled(app, enabled)
+        _sentenceContextEnabled.value = enabled
+        LogBus.log("VM", "문맥 이어 번역 ${if (enabled) "ON" else "OFF"}")
+    }
+
+    fun toggleSentenceContext() {
+        setSentenceContextEnabled(!_sentenceContextEnabled.value)
+    }
+
+    /** v0.9.6: 재생 시크 시 대기 중인 문맥/버퍼를 비워 이전 위치 문장과 잘못 합치지 않게 한다. */
+    fun onPlaybackSeek() {
+        try {
+            pcmEngine?.onSeek()
+        } catch (_: Throwable) {
+        }
+    }
+
     /**
      * 감지된/직접 미디어 URL 을 앱 내 ExoPlayer 로 원탭 재생한다.
      * silent=true 면 스피커(플레이어) 볼륨을 0으로 두고, ExoPlayer 가 디코딩하는 원본 PCM 을
@@ -1474,7 +1523,8 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             },
             sttModeProvider = { _senseVoice.value.mode },
             vadHintFactory = { SileroVadHint.createIfAvailable(getApplication()) },
-            onSegment = { original, translated -> recordPipelineTranscript(original, translated) }
+            sentenceContextEnabled = { _sentenceContextEnabled.value },
+            onSegment = { original, translated, merged -> recordPipelineTranscript(original, translated, merged) }
         ) { original, translated, isFinal ->
             _subtitle.value = SubtitleCue(original, translated, isFinal)
         }

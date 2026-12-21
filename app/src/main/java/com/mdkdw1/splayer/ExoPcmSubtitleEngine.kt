@@ -73,7 +73,9 @@ class ExoPcmSubtitleEngine(
     /** AUTO(Groq 우선·자동 폴백) / OFFLINE(SenseVoice 우선). */
     private val sttModeProvider: () -> SttEngineMode = { SttEngineMode.AUTO },
     /** Silero VAD 등 외부 프레임 힌트 공급자(없으면 기본 적응형 VAD). */
-    private val vadHintFactory: (() -> SpeechHint?)? = null
+    private val vadHintFactory: (() -> SpeechHint?)? = null,
+    /** v0.9.6: 문맥 이어 번역(미완결 문장 + 다음 발화를 합쳐 재번역) ON/OFF 공급자. */
+    private val sentenceContextEnabled: () -> Boolean = { true }
 ) {
 
     companion object {
@@ -103,7 +105,9 @@ class ExoPcmSubtitleEngine(
         val actualSource: String,
         val targetLang: String,
         val positionMs: Long,
-        val durationMs: Long
+        val durationMs: Long,
+        /** v0.9.6: 발화가 도착(인식 완료)한 시각 — 문맥 이어 번역 시간 창 판단용. */
+        val arrivedAtMs: Long = 0L
     )
 
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
@@ -119,6 +123,9 @@ class ExoPcmSubtitleEngine(
         null
     }
     private val chunker = PcmSubtitleChunker(speechHint = speechHint)
+
+    /** v0.9.6: 직전 미완결 문장을 기억해 다음 발화와 합쳐 번역 보정한다. */
+    private val sentenceTracker = SentenceContextTracker()
 
     /** 자막 원문마다 부여하는 단조 증가 순서 번호 — 늦은 번역 결과를 가려내는 데 쓴다. */
     private val sequence = AtomicLong(0L)
@@ -189,6 +196,7 @@ class ExoPcmSubtitleEngine(
             latestSeq.set(0L)
             finalDeliveredSeq = 0L
             lastOriginalText = ""
+            sentenceTracker.clear()
             if (on) {
                 lastError = ""
             }
@@ -243,6 +251,7 @@ class ExoPcmSubtitleEngine(
             translationQueue.clear()
             latestSeq.set(0L)
             finalDeliveredSeq = 0L
+            sentenceTracker.clear()
         }
         try {
             wake.close()
@@ -259,6 +268,28 @@ class ExoPcmSubtitleEngine(
     }
 
     private fun isStillActive(gen: Int): Boolean = active && !closed && gen == generation
+
+    /**
+     * v0.9.6: 시크(seek)/재시작 시 직전 대기 문맥과 버퍼를 비운다.
+     * 세대(generation)를 올려 시크 전 오디오의 늦은 인식/번역 결과가 새 위치 자막을 덮지 않게 한다.
+     */
+    fun onSeek() {
+        synchronized(chunkLock) {
+            generation++
+            chunker.reset()
+            queue.clear()
+            translationQueue.clear()
+            latestSeq.set(0L)
+            finalDeliveredSeq = 0L
+            lastOriginalText = ""
+            sentenceTracker.clear()
+        }
+        try {
+            wake.trySend(Unit)
+            translationWake.trySend(Unit)
+        } catch (_: Throwable) {
+        }
+    }
 
     private suspend fun runLoop() {
         while (!closed) {
@@ -486,8 +517,9 @@ class ExoPcmSubtitleEngine(
             val actualSource = SubtitleTextUtils.resolveSourceLang(srcLang, detectedLang)
             // v0.9.5: 자막 타임라인은 청크가 끝난 시점의 재생 위치에서 청크 길이를 빼 시작점을 추정한다.
             val chunkStartMs = (item.capturePositionMs - item.durationMs).coerceAtLeast(0L)
+            val arrivedAtMs = clock()
             val dropped = translationQueue.offer(
-                TranslationJob(gen, seq, deduped, actualSource, tgtLang, chunkStartMs, item.durationMs)
+                TranslationJob(gen, seq, deduped, actualSource, tgtLang, chunkStartMs, item.durationMs, arrivedAtMs)
             )
             if (dropped > 0) {
                 LogBus.log(TAG, "번역 큐 포화 — 오래된 번역 ${dropped}건 생략")
@@ -548,16 +580,39 @@ class ExoPcmSubtitleEngine(
         val gen = job.generation
         if (!isStillActive(gen)) return
 
+        // v0.9.6: 직전 미완결 문장이 시간 창·언어·길이·sequence 조건을 만족하면 이어 붙여 전체 문장으로 번역한다.
+        val ctxEnabled = try {
+            sentenceContextEnabled()
+        } catch (_: Throwable) {
+            true
+        }
+        val endMs = job.positionMs + job.durationMs.coerceAtLeast(200L)
+        val merge = if (ctxEnabled) {
+            sentenceTracker.tryMerge(
+                nextText = job.original,
+                nextLanguage = job.actualSource,
+                nextSeq = job.seq,
+                nextGeneration = gen,
+                nextArrivedAtMs = job.arrivedAtMs,
+                nextStartMs = job.positionMs,
+                nextEndMs = endMs
+            )
+        } else {
+            sentenceTracker.clear()
+            null
+        }
+        val sourceText = merge?.combinedText ?: job.original
+
         val translated = if (job.actualSource != "auto" && job.actualSource == job.targetLang) {
-            job.original
+            sourceText
         } else {
             try {
-                translateFn(job.original, job.targetLang, job.actualSource).ifBlank { job.original }
+                translateFn(sourceText, job.targetLang, job.actualSource).ifBlank { sourceText }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
                 LogBus.log(TAG, "번역 실패(원문 유지): ${e.message}")
-                job.original
+                sourceText
             }
         }
         if (!isStillActive(gen)) return
@@ -565,15 +620,39 @@ class ExoPcmSubtitleEngine(
         // 이전 청크의 늦은 번역 결과는 최신 원문 자막을 덮어쓰지 않는다.
         val isLatest = latestSeq.get() == job.seq
         if (isLatest) {
-            deliver(gen, job.original, translated, isFinal = true)
+            deliver(gen, sourceText, translated, isFinal = true)
             finalDeliveredSeq = job.seq
         }
 
-        // 세그먼트(대본)에는 순서대로 모두 남긴다.
-        val endMs = job.positionMs + job.durationMs.coerceAtLeast(200L)
+        // 세그먼트(대본)에는 순서대로 남긴다. 합쳐진 결과는 직전 줄을 교체하도록 표시한다.
+        val segStartMs = merge?.startMs ?: job.positionMs
+        val segEndMs = merge?.endMs ?: endMs
         try {
-            onSegment(SubtitlePipeline.Segment(job.positionMs, endMs, job.original, translated))
+            onSegment(
+                SubtitlePipeline.Segment(
+                    segStartMs,
+                    segEndMs,
+                    sourceText,
+                    translated,
+                    mergedFromPrevious = merge != null
+                )
+            )
         } catch (_: Throwable) {
+        }
+
+        // 다음 발화와 이어 붙일 수 있도록 현재 문장(합쳐진 문장 포함)을 기억한다.
+        if (ctxEnabled) {
+            sentenceTracker.rememberCompleted(
+                text = sourceText,
+                language = job.actualSource,
+                seq = job.seq,
+                generation = gen,
+                arrivedAtMs = job.arrivedAtMs,
+                startMs = segStartMs,
+                endMs = segEndMs
+            )
+        } else {
+            sentenceTracker.clear()
         }
 
         if (isLatest && !sttBusy) {

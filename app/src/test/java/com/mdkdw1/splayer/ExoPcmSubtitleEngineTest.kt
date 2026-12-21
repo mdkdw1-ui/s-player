@@ -66,14 +66,19 @@ class ExoPcmSubtitleEngineTest {
         val senseVoiceTranscribe: (suspend (FloatArray, String) -> PcmSttResult)? = null,
         val sttMode: SttEngineMode = SttEngineMode.AUTO,
         val vadHintFactory: (() -> SpeechHint?)? = null,
-        val positionMs: Long = 12345L
+        var positionMs: Long = 12345L,
+        // ===== v0.9.6: 문맥 이어 번역 기본값은 기존 테스트 보존을 위해 OFF =====
+        val sentenceContextEnabled: Boolean = false,
+        var nowMs: Long = 1_000_000L,
+        val translateOverride: (suspend (String, String, String) -> String)? = null
     ) {
-        val calls: MutableList<String> = Collections.synchronizedList(mutableListOf())
-        val offlineCalls: MutableList<String> = Collections.synchronizedList(mutableListOf())
-        val delays: MutableList<Long> = Collections.synchronizedList(mutableListOf())
-        val statuses: MutableList<Status> = Collections.synchronizedList(mutableListOf())
-        val cues: MutableList<Cue> = Collections.synchronizedList(mutableListOf())
-        val segments: MutableList<SubtitlePipeline.Segment> = Collections.synchronizedList(mutableListOf())
+        val calls: MutableList<String> = java.util.concurrent.CopyOnWriteArrayList()
+        val offlineCalls: MutableList<String> = java.util.concurrent.CopyOnWriteArrayList()
+        val delays: MutableList<Long> = java.util.concurrent.CopyOnWriteArrayList()
+        val statuses: MutableList<Status> = java.util.concurrent.CopyOnWriteArrayList()
+        val cues: MutableList<Cue> = java.util.concurrent.CopyOnWriteArrayList()
+        val segments: MutableList<SubtitlePipeline.Segment> = java.util.concurrent.CopyOnWriteArrayList()
+        val translations: MutableList<String> = java.util.concurrent.CopyOnWriteArrayList()
 
         val engine = ExoPcmSubtitleEngine(
             sourceLangCode = { srcLang },
@@ -96,8 +101,12 @@ class ExoPcmSubtitleEngineTest {
                     }
                 }
             },
-            translateFn = { text, _, _ -> "번역:$text" },
+            translateFn = { text, _, _ ->
+                translations.add(text)
+                translateOverride?.invoke(text, "ko", "en") ?: "번역:$text"
+            },
             delayFn = { delays.add(it) },
+            clock = { nowMs },
             senseVoiceInstalled = { senseVoiceInstalled },
             senseVoiceTranscribe = senseVoiceTranscribe?.let { fn ->
                 val wrapped: suspend (FloatArray, String) -> PcmSttResult = { samples, lang ->
@@ -107,7 +116,8 @@ class ExoPcmSubtitleEngineTest {
                 wrapped
             },
             sttModeProvider = { sttMode },
-            vadHintFactory = vadHintFactory
+            vadHintFactory = vadHintFactory,
+            sentenceContextEnabled = { sentenceContextEnabled }
         )
     }
 
@@ -286,7 +296,7 @@ class ExoPcmSubtitleEngineTest {
         val started = CompletableDeferred<Unit>()
         val gate = CompletableDeferred<Unit>()
         var call = 0
-        val cues: MutableList<Cue> = Collections.synchronizedList(mutableListOf())
+        val cues: MutableList<Cue> = java.util.concurrent.CopyOnWriteArrayList()
         val engine = ExoPcmSubtitleEngine(
             sourceLangCode = { "en" },
             targetLangCode = { "ko" },
@@ -303,7 +313,8 @@ class ExoPcmSubtitleEngineTest {
                 }
             },
             translateFn = { text, _, _ -> "번역:$text" },
-            delayFn = {}
+            delayFn = {},
+            sentenceContextEnabled = { false }
         )
         engine.setActive(true)
         engine.pushSamples(chunkAudio())
@@ -335,8 +346,8 @@ class ExoPcmSubtitleEngineTest {
         val firstTranslationStarted = CompletableDeferred<Unit>()
         val releaseFirstTranslation = CompletableDeferred<Unit>()
         var sttCall = 0
-        val cues: MutableList<Cue> = Collections.synchronizedList(mutableListOf())
-        val segments: MutableList<SubtitlePipeline.Segment> = Collections.synchronizedList(mutableListOf())
+        val cues: MutableList<Cue> = java.util.concurrent.CopyOnWriteArrayList()
+        val segments: MutableList<SubtitlePipeline.Segment> = java.util.concurrent.CopyOnWriteArrayList()
         val engine = ExoPcmSubtitleEngine(
             sourceLangCode = { "en" },
             targetLangCode = { "ko" },
@@ -356,7 +367,8 @@ class ExoPcmSubtitleEngineTest {
                     "번역:$text"
                 }
             },
-            delayFn = {}
+            delayFn = {},
+            sentenceContextEnabled = { false }
         )
         engine.setActive(true)
         engine.pushSamples(chunkAudio())
@@ -397,7 +409,8 @@ class ExoPcmSubtitleEngineTest {
             apiKeyProvider = { "test-key" },
             groqTranscribe = { _, _, _ -> PcmSttResult.Success("Hello fallback", "en") },
             translateFn = { _, _, _ -> throw IllegalStateException("translate down") },
-            delayFn = {}
+            delayFn = {},
+            sentenceContextEnabled = { false }
         )
         failingEngine.setActive(true)
         failingEngine.pushSamples(chunkAudio())

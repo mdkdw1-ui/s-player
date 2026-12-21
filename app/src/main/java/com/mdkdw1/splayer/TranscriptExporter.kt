@@ -40,9 +40,16 @@ class TranscriptSession(
 
     /**
      * 한 자막 조각을 세션에 추가한다.
+     * @param replacesPrevious v0.9.6: 문맥 이어 번역으로 직전 줄을 합친 문장으로 교체할 때 true
      * @return 실제로 추가/갱신되었으면 true, 빈 텍스트면 false.
      */
-    fun add(original: String, translated: String, startMs: Long, endMs: Long): Boolean {
+    fun add(
+        original: String,
+        translated: String,
+        startMs: Long,
+        endMs: Long,
+        replacesPrevious: Boolean = false
+    ): Boolean {
         val o = original.trim()
         val t = translated.trim()
         if (o.isEmpty() && t.isEmpty()) return false
@@ -50,6 +57,17 @@ class TranscriptSession(
         val end = maxOf(endMs, start + 1L)
         val cap = maxEntries.coerceAtLeast(1)
         synchronized(lock) {
+            if (replacesPrevious && entries.isNotEmpty()) {
+                // 직전 발화를 합쳐진 전체 문장으로 교체 — 대본에 중복 줄이 남지 않는다.
+                val last = entries[entries.size - 1]
+                entries[entries.size - 1] = TranscriptEntry(
+                    startMs = last.startMs,
+                    endMs = maxOf(last.endMs, end),
+                    original = o.ifEmpty { last.original },
+                    translated = t.ifEmpty { last.translated }
+                )
+                return true
+            }
             val last = entries.lastOrNull()
             if (last != null) {
                 val sameText = last.original.trim() == o && last.translated.trim() == t
