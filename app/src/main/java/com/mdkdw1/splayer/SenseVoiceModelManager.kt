@@ -65,7 +65,13 @@ object SenseVoiceModelManager {
         val message: String
     )
 
-    data class DownloadResult(val success: Boolean, val cancelled: Boolean = false, val error: String? = null)
+    /** v0.9.10: [retryable] 은 네트워크/일시 오류 등 WorkManager 재시도가 의미 있는 실패인지 표시. */
+    data class DownloadResult(
+        val success: Boolean,
+        val cancelled: Boolean = false,
+        val error: String? = null,
+        val retryable: Boolean = false
+    )
 
     data class VerifyResult(val valid: Boolean, val issues: List<String>, val checkedBytes: Long = 0L)
 
@@ -99,7 +105,11 @@ object SenseVoiceModelManager {
     private sealed class FileOutcome {
         object Complete : FileOutcome()
         object Cancelled : FileOutcome()
-        data class Failed(val message: String, val restart: Boolean = false) : FileOutcome()
+        data class Failed(
+            val message: String,
+            val restart: Boolean = false,
+            val retryable: Boolean = true
+        ) : FileOutcome()
     }
 
     private suspend fun downloadLocked(
@@ -176,7 +186,11 @@ object SenseVoiceModelManager {
             )
             when (outcome) {
                 is FileOutcome.Cancelled -> return DownloadResult(false, cancelled = true)
-                is FileOutcome.Failed -> return DownloadResult(false, error = "Silero VAD: ${outcome.message}")
+                is FileOutcome.Failed -> return DownloadResult(
+                    false,
+                    error = "Silero VAD: ${outcome.message}",
+                    retryable = outcome.retryable
+                )
                 is FileOutcome.Complete -> {
                     if (!moveReplacing(vadPart, vadFinal)) {
                         return DownloadResult(false, error = "Silero VAD 저장 실패")
@@ -236,7 +250,11 @@ object SenseVoiceModelManager {
         )
         when (archiveOutcome) {
             is FileOutcome.Cancelled -> return DownloadResult(false, cancelled = true)
-            is FileOutcome.Failed -> return DownloadResult(false, error = "SenseVoice 모델: ${archiveOutcome.message}")
+            is FileOutcome.Failed -> return DownloadResult(
+                false,
+                error = "SenseVoice 모델: ${archiveOutcome.message}",
+                retryable = archiveOutcome.retryable
+            )
             is FileOutcome.Complete -> Unit
         }
 
@@ -337,9 +355,12 @@ object SenseVoiceModelManager {
                             // Range 시작 위치가 서버 파일 범위를 벗어남 → 부분 파일 삭제 후 한 번만 처음부터
                             deleteQuietly(partFile)
                             if (canRestart) FileOutcome.Failed("이어받기 위치 오류 · 처음부터 다시 시도", restart = true)
-                            else FileOutcome.Failed("HTTP 416")
+                            else FileOutcome.Failed("HTTP 416", retryable = false)
                         }
-                        !resp.isSuccessful -> FileOutcome.Failed("HTTP $code")
+                        !resp.isSuccessful -> FileOutcome.Failed(
+                            "HTTP $code",
+                            retryable = SenseVoiceDownloadPolicy.isRetryableHttpCode(code)
+                        )
                         else -> {
                             val append = SenseVoiceModelSpec.acceptsPartialResponse(
                                 plan.startOffset, code, SenseVoiceModelSpec.parseContentRangeStart(resp.header("Content-Range"))
@@ -392,9 +413,15 @@ object SenseVoiceModelManager {
                                         cancelled -> FileOutcome.Cancelled
                                         overflow -> {
                                             deleteQuietly(partFile)
-                                            FileOutcome.Failed("파일 크기가 예상보다 큽니다 (${SenseVoiceModelSpec.formatMb(written)})")
+                                            FileOutcome.Failed(
+                                                "파일 크기가 예상보다 큽니다 (${SenseVoiceModelSpec.formatMb(written)})",
+                                                retryable = false
+                                            )
                                         }
-                                        lowSpace -> FileOutcome.Failed("저장 공간 부족 — 불필요한 파일을 정리한 뒤 다시 시도하세요")
+                                        lowSpace -> FileOutcome.Failed(
+                                            "저장 공간 부족 — 불필요한 파일을 정리한 뒤 다시 시도하세요",
+                                            retryable = false
+                                        )
                                         readError != null -> FileOutcome.Failed("연결 끊김 (${SenseVoiceModelSpec.formatMb(partFile.safeLength())} / ${SenseVoiceModelSpec.formatMb(expectedTotal)}) — 다시 누르면 이어받기")
                                         written < expectedTotal -> FileOutcome.Failed("다운로드 중단 (${SenseVoiceModelSpec.formatMb(written)} / ${SenseVoiceModelSpec.formatMb(expectedTotal)}) — 다시 누르면 이어받기")
                                         else -> {
@@ -411,7 +438,10 @@ object SenseVoiceModelManager {
                                                     sha == null -> FileOutcome.Cancelled
                                                     !sha.equals(expectedSha256, ignoreCase = true) -> {
                                                         deleteQuietly(partFile)
-                                                        FileOutcome.Failed("무결성(SHA-256) 검증 실패 — 손상된 다운로드 파일을 삭제했습니다. 다시 시도하세요")
+                                                        FileOutcome.Failed(
+                                                            "무결성(SHA-256) 검증 실패 — 손상된 다운로드 파일을 삭제했습니다. 다시 시도하세요",
+                                                            retryable = false
+                                                        )
                                                     }
                                                     else -> FileOutcome.Complete
                                                 }

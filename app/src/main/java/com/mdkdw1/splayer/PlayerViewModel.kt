@@ -124,6 +124,9 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     val senseVoice: StateFlow<SenseVoiceStatus> = _senseVoice
 
     private var senseVoiceJob: Job? = null
+    // v0.9.10: SenseVoice 다운로드는 WorkManager 가 소유(앱이 백그라운드/재시작돼도 유지) — 상태만 관찰한다.
+    private var senseVoiceWorkObserver: Job? = null
+    private var senseVoiceWorkPhase: SenseVoiceDownloadPolicy.Phase = SenseVoiceDownloadPolicy.Phase.IDLE
 
     private val _sttState = MutableStateFlow(SttState())
     val sttState: StateFlow<SttState> = _sttState
@@ -326,6 +329,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         refreshModelStatus()
         refreshWhisperStatus()
         refreshSenseVoiceStatus()
+        observeSenseVoiceDownloadWork()
         refreshModelFolder()
         refreshWebData()
         LogBus.log("VM", "init")
@@ -546,92 +550,165 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         LogBus.log("VM", "STT 엔진 모드: ${mode.displayName}")
     }
 
-    /** 다운로드 시작/이어받기. 이미 설치돼 있으면 무결성 확인 후 완료 처리. */
+    /** 다운로드 시작/이어받기. WorkManager 고유 작업(KEEP)으로 등록해 중복 실행과 백그라운드 중단을 막는다. */
     fun downloadSenseVoiceModel() {
         val app = getApplication<Application>()
-        if (_senseVoice.value.downloading) return
-        if (_senseVoice.value.installed && !_senseVoice.value.verifying) {
+        val current = _senseVoice.value
+        if (SenseVoiceDownloadPolicy.shouldIgnoreStart(current.downloading, senseVoiceWorkPhase == SenseVoiceDownloadPolicy.Phase.RUNNING || senseVoiceWorkPhase == SenseVoiceDownloadPolicy.Phase.ENQUEUED)) return
+        if (current.installed && !current.verifying) {
             refreshSenseVoiceStatus()
             return
         }
+        if (current.verifying) return
+        val st = SenseVoiceModelManager.state(app)
         _senseVoice.update {
             it.copy(
                 downloading = true,
-                progress = 0f,
-                downloadedBytes = it.partialBytes,
-                stage = "다운로드 준비 중...",
+                progress = SenseVoiceDownloadPolicy.fallbackFraction(st.partialBytes, st.totalInstalledBytes),
+                downloadedBytes = st.partialBytes,
+                totalBytes = SenseVoiceModelSpec.TOTAL_DOWNLOAD_BYTES,
+                stage = if (st.partialBytes > 0L) "이어받기 준비 중..." else "다운로드 준비 중...",
+                partialBytes = st.partialBytes,
                 error = null,
                 verifyMessage = null
             )
         }
-        senseVoiceJob = viewModelScope.launch {
+        SenseVoiceDownloadWork.enqueue(app)
+        LogBus.log("VM", "SenseVoice WorkManager 다운로드 요청 (partial=${SenseVoiceModelSpec.formatMb(st.partialBytes)})")
+    }
+
+    fun cancelSenseVoiceDownload() {
+        val app = getApplication<Application>()
+        SenseVoiceDownloadWork.cancel(app)
+        _senseVoice.update {
+            it.copy(
+                downloading = false,
+                stage = if (it.partialBytes > 0L) "다운로드 취소됨 · 다시 누르면 이어받기" else ""
+            )
+        }
+        refreshSenseVoiceStatus()
+        LogBus.log("VM", "SenseVoice 다운로드 취소 요청(WorkManager)")
+    }
+
+    /** v0.9.10: WorkManager 고유 작업 상태를 관찰해 진행률·성공·실패·취소를 UI 에 반영(앱 재시작 시에도 복원). */
+    private fun observeSenseVoiceDownloadWork() {
+        val app = getApplication<Application>()
+        senseVoiceWorkObserver?.cancel()
+        senseVoiceWorkObserver = viewModelScope.launch {
             try {
-                val result = SenseVoiceModelManager.download(app) { p ->
-                    _senseVoice.update {
-                        it.copy(
-                            progress = p.fraction.coerceIn(0f, 1f),
-                            downloadedBytes = p.downloadedBytes,
-                            totalBytes = p.totalBytes,
-                            stage = p.message
+                SenseVoiceDownloadWork.observe(app).collect { snapshots ->
+                    applySenseVoiceSnapshots(app, snapshots)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                LogBus.log("VM", "SenseVoice WorkManager 상태 관찰 실패: ${e.message ?: e.javaClass.simpleName}")
+            }
+        }
+    }
+
+    private fun applySenseVoiceSnapshots(app: Application, snapshots: List<SenseVoiceDownloadPolicy.Snapshot>) {
+        val savedId = SenseVoiceDownloadWork.savedWorkId(app)
+        val snap = SenseVoiceDownloadPolicy.selectSnapshot(snapshots, savedId) ?: return
+        if (snap.active && snap.workId.isNotEmpty() && snap.workId != savedId) {
+            SenseVoiceDownloadWork.saveWorkId(app, snap.workId)
+        }
+        val prevPhase = senseVoiceWorkPhase
+        senseVoiceWorkPhase = snap.phase
+        val st = SenseVoiceModelManager.state(app)
+        when (snap.phase) {
+            SenseVoiceDownloadPolicy.Phase.ENQUEUED,
+            SenseVoiceDownloadPolicy.Phase.RUNNING -> {
+                val fallback = SenseVoiceDownloadPolicy.fallbackFraction(st.partialBytes, st.totalInstalledBytes)
+                val fraction = when {
+                    snap.fraction >= 1f -> 1f
+                    snap.fraction > 0f -> snap.fraction
+                    else -> fallback
+                }
+                _senseVoice.update { cur ->
+                    cur.copy(
+                        downloading = true,
+                        verifying = false,
+                        progress = fraction,
+                        downloadedBytes = if (snap.downloadedBytes > 0L) snap.downloadedBytes else st.partialBytes,
+                        totalBytes = if (snap.totalBytes > 0L) snap.totalBytes else SenseVoiceModelSpec.TOTAL_DOWNLOAD_BYTES,
+                        stage = snap.message.ifBlank {
+                            if (snap.phase == SenseVoiceDownloadPolicy.Phase.ENQUEUED) "다운로드 대기 중..." else "다운로드 준비 중..."
+                        },
+                        installed = st.installed,
+                        modelReady = st.modelReady,
+                        vadReady = st.vadReady,
+                        installedBytes = st.totalInstalledBytes,
+                        partialBytes = st.partialBytes,
+                        error = null,
+                        verifyMessage = null
+                    )
+                }
+            }
+            SenseVoiceDownloadPolicy.Phase.SUCCEEDED -> {
+                _senseVoice.update { cur ->
+                    cur.copy(
+                        downloading = false,
+                        verifying = false,
+                        installed = st.installed,
+                        modelReady = st.modelReady,
+                        vadReady = st.vadReady,
+                        installedBytes = st.totalInstalledBytes,
+                        partialBytes = st.partialBytes,
+                        progress = if (st.installed) 1f else cur.progress,
+                        stage = if (st.installed) "설치 완료" else cur.stage,
+                        error = null
+                    )
+                }
+                if ((prevPhase == SenseVoiceDownloadPolicy.Phase.ENQUEUED || prevPhase == SenseVoiceDownloadPolicy.Phase.RUNNING) && st.installed) {
+                    LogBus.log("VM", "SenseVoice 다운로드 완료(WorkManager): ${SenseVoiceModelSpec.formatMb(st.totalInstalledBytes)}")
+                    refreshEnginesForSenseVoice()
+                }
+            }
+            SenseVoiceDownloadPolicy.Phase.FAILED -> {
+                if (snap.cancelled) {
+                    _senseVoice.update { cur ->
+                        cur.copy(
+                            downloading = false,
+                            verifying = false,
+                            stage = if (st.partialBytes > 0L) "다운로드 취소됨 · 다시 누르면 이어받기" else "",
+                            partialBytes = st.partialBytes,
+                            error = null
                         )
                     }
-                }
-                val st = SenseVoiceModelManager.state(app)
-                _senseVoice.update {
-                    when {
-                        result.success -> it.copy(
+                } else {
+                    val err = snap.error?.takeIf { it.isNotBlank() } ?: "다운로드 실패"
+                    _senseVoice.update { cur ->
+                        cur.copy(
                             downloading = false,
-                            progress = 1f,
-                            stage = "설치 완료",
+                            verifying = false,
                             installed = st.installed,
                             modelReady = st.modelReady,
                             vadReady = st.vadReady,
                             installedBytes = st.totalInstalledBytes,
                             partialBytes = st.partialBytes,
-                            error = null
-                        )
-                        result.cancelled -> it.copy(
-                            downloading = false,
-                            stage = "다운로드 취소됨 · 다시 누르면 이어받기",
-                            partialBytes = st.partialBytes,
-                            error = null
-                        )
-                        else -> it.copy(
-                            downloading = false,
                             stage = "",
-                            partialBytes = st.partialBytes,
-                            error = result.error ?: "다운로드 실패"
+                            error = err
                         )
                     }
+                    if (prevPhase == SenseVoiceDownloadPolicy.Phase.ENQUEUED || prevPhase == SenseVoiceDownloadPolicy.Phase.RUNNING) {
+                        LogBus.log("VM", "SenseVoice 다운로드 실패(WorkManager): $err")
+                    }
                 }
-                LogBus.log("VM", "SenseVoice 다운로드 결과: success=${result.success}, cancelled=${result.cancelled}, error=${result.error}")
-                if (result.success) refreshEnginesForSenseVoice()
-            } catch (e: CancellationException) {
-                refreshSenseVoiceStatus()
-                _senseVoice.update {
-                    it.copy(
+            }
+            SenseVoiceDownloadPolicy.Phase.CANCELLED -> {
+                _senseVoice.update { cur ->
+                    cur.copy(
                         downloading = false,
-                        stage = "다운로드 취소됨 · 다시 누르면 이어받기",
+                        verifying = false,
+                        stage = if (st.partialBytes > 0L) "다운로드 취소됨 · 다시 누르면 이어받기" else "",
+                        partialBytes = st.partialBytes,
                         error = null
                     )
                 }
-                LogBus.log("VM", "SenseVoice 다운로드 취소됨(이어받기 가능)")
-            } catch (e: Throwable) {
-                _senseVoice.update {
-                    it.copy(downloading = false, error = e.message ?: "다운로드 실패")
-                }
-                LogBus.log("VM", "SenseVoice 다운로드 예외: ${e.message}")
-            } finally {
-                senseVoiceJob = null
             }
+            SenseVoiceDownloadPolicy.Phase.IDLE -> Unit
         }
-    }
-
-    fun cancelSenseVoiceDownload() {
-        senseVoiceJob?.cancel()
-        senseVoiceJob = null
-        _senseVoice.update { it.copy(downloading = false, stage = "다운로드 취소됨 · 다시 누르면 이어받기") }
-        refreshSenseVoiceStatus()
     }
 
     fun verifySenseVoiceModel() {
@@ -675,6 +752,8 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         val app = getApplication<Application>()
         senseVoiceJob?.cancel()
         senseVoiceJob = null
+        // 다운로드 중이면 WorkManager 작업을 취소하고(부분 파일은 남음) 삭제가 mutex 를 잡을 때까지 기다린다.
+        SenseVoiceDownloadWork.cancel(app)
         viewModelScope.launch {
             try {
                 SenseVoiceModelManager.delete(app)
@@ -1713,6 +1792,9 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         pipeline = null
         senseVoiceJob?.cancel()
         senseVoiceJob = null
+        senseVoiceWorkObserver?.cancel()
+        senseVoiceWorkObserver = null
+        // v0.9.10: SenseVoice 다운로드 WorkManager 작업은 여기서 취소하지 않는다 — 앱을 닫아도 이어서 진행.
         pcmEngine?.close()
         pcmEngine = null
         // v0.9.5: SenseVoice 네이티브 인식기 메모리 해제

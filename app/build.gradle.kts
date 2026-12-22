@@ -18,8 +18,8 @@ android {
         applicationId = "com.mdkdw1.splayer"
         minSdk = 24
         targetSdk = 34
-        versionCode = 27
-        versionName = "0.9.9"
+        versionCode = 28
+        versionName = "0.9.10"
 
         // Groq API 키 (GitHub Secret 에서 주입)
         buildConfigField(
@@ -110,6 +110,11 @@ android {
 
     testOptions {
         unitTests.isReturnDefaultValues = true
+        // 테스트 실행 JVM 도 스레드/메모리를 적게 쓰도록 제한(CI·저메모리 로컬 환경 모두 안정)
+        unitTests.all { test ->
+            test.maxParallelForks = 1
+            test.jvmArgs("-XX:ActiveProcessorCount=1", "-XX:+UseSerialGC", "-Xmx768m", "-XX:MaxMetaspaceSize=320m")
+        }
     }
 }
 
@@ -136,6 +141,10 @@ dependencies {
 
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+
+    // v0.9.10: WorkManager — SenseVoice 모델 다운로드를 앱 백그라운드/네트워크 끊김에도 지속
+    // (CoroutineWorker + NetworkType.CONNECTED 제약 + Exponential Backoff + 고유 작업 KEEP)
+    implementation("androidx.work:work-runtime-ktx:2.9.1")
 
     // v0.9.5: sherpa-onnx (SenseVoice 오프라인 STT + Silero VAD) — k2-fsa/sherpa-onnx v2.0.4 공식 Android AAR (JitPack)
     implementation("com.github.k2-fsa.sherpa-onnx:sherpa-onnx:v2.0.4")
