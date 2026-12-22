@@ -50,7 +50,17 @@ object AdBlockPolicy {
         "realsrv.com",
         "ero-advertising.com",
         "trafficfactory.com",
-        "juicyads.com",
+        "trafficstars.com", "traffichaus.com", "magsrv.com", "bidgear.com",
+        "a-ads.com", "adskeeper.com", "galaksion.com", "richads.com",
+        "pushground.com", "evadav.com", "monetag.com", "inpagepush.com",
+        "onclkds.com", "acscdn.com", "adtrue.com", "adxpansion.com",
+        "plugrush.com", "adreactor.com", "adcash.com", "propellerclick.com",
+        "popmyads.com", "bidvertiser.com", "clicksor.com", "zeroredirect.com",
+        "admaven.com", "highperformanceformat.com", "highcpmgate.com",
+        "effectivegatecpm.com", "profitableratecpm.com", "diffusedpassionquaking.com",
+        "pemsrv.com", "rmhfrtnd.com", "mnaspm.com", "reebr.com",
+        "chaturbate.com", "stripchat.com", "bongacams.com", "livejasmin.com",
+        "cam4.com", "myfreecams.com", "xlovecam.com", "mc.yandex.ru",
         // 광고 입찰/분석/추적
         "adform.net",
         "amazon-adsystem.com",
@@ -79,7 +89,7 @@ object AdBlockPolicy {
         "/ads/",
         "/adv/",
         "/advert",
-        "/adserver"
+        "/adserver", "/popunder", "/pop.js", "/popunder.js", "/adbanner", "/banner_ad", "/pagead/", "/prebid", "/gpt/pubads", "/vast?", "/ima3.js", "zoneid=", "popunder="
     )
 
     /** 미디어 스트림 확장자 — 광고 차단 오탐 금지. */
@@ -193,8 +203,35 @@ object AdBlockPolicy {
         return AD_PATH_PATTERNS.any { pq.contains(it) }
     }
 
+    private val SUSPICIOUS_TRACKING_PATTERNS = listOf(
+        "/click?", "/go?", "/redirect?", "/redir?", "/track?", "/clk?", "/out?",
+        "/pop?", "/popunder", "click_id=", "clickid=", "aff_id=", "affid=",
+        "subid=", "sub_id=", "zoneid=", "popunder=", "campaign_id="
+    )
+    private val TRUSTED_AUTH_DOMAINS = listOf(
+        "accounts.google.com", "appleid.apple.com", "nid.naver.com", "kauth.kakao.com", "github.com"
+    )
+    fun isSuspiciousTrackingUrl(url: String?): Boolean {
+        val raw = url?.trim().orEmpty()
+        if (raw.isEmpty()) return false
+        val pq = pathAndQueryOf(raw).lowercase(Locale.US)
+        return SUSPICIOUS_TRACKING_PATTERNS.any { pq.contains(it) }
+    }
     private fun isTrustedPopupHost(host: String): Boolean =
-        TRUSTED_POPUP_DOMAINS.any { d -> host == d || host.endsWith(".$d") }
+        TRUSTED_POPUP_DOMAINS.any { d -> host == d || host.endsWith(".$d") } ||
+            TRUSTED_AUTH_DOMAINS.any { d -> host == d || host.endsWith(".$d") }
+    fun shouldBlockRedirect(url: String?, enabled: Boolean, pageUrl: String?): Boolean {
+        if (!enabled) return false
+        val raw = url?.trim().orEmpty()
+        if (raw.isEmpty() || !HTTP_SCHEME.containsMatchIn(raw)) return false
+        if (isMediaOrAudioUrl(raw) || isDocumentUrl(raw)) return false
+        if (matchesAdRule(raw)) return true
+        val targetHost = hostOf(raw) ?: return false
+        val pageHost = hostOf(pageUrl) ?: return false
+        if (targetHost == pageHost || registrableDomain(targetHost) == registrableDomain(pageHost)) return false
+        if (isTrustedPopupHost(targetHost)) return false
+        return isSuspiciousTrackingUrl(raw)
+    }
 
     /**
      * `shouldInterceptRequest` 서브리소스 차단 여부.
@@ -247,12 +284,12 @@ object AdBlockPolicy {
         if (raw.isEmpty() || !HTTP_SCHEME.containsMatchIn(raw)) return false
         if (isMediaOrAudioUrl(raw) || isDocumentUrl(raw)) return false
         if (matchesAdRule(raw)) return true
-        if (isUserGesture) return false
         val targetHost = hostOf(raw) ?: return false
         val pageHost = hostOf(pageUrl) ?: return false
         if (targetHost == pageHost) return false
         if (registrableDomain(targetHost) == registrableDomain(pageHost)) return false
         if (isTrustedPopupHost(targetHost)) return false
+        if (isUserGesture) return isSuspiciousTrackingUrl(raw)
         return true
     }
 }

@@ -497,6 +497,12 @@ class ExoPcmSubtitleEngine(
                     // STT 실패 & 폴백 없음 → 오류 상태를 남기고 다음 청크로 계속
                     status(gen, "error", "음성 인식 실패 · 계속")
                 } else {
+                    val reason = when {
+                        original.isEmpty() -> "빈 인식 결과"
+                        original.length < 2 -> "1글자('${original}')"
+                        else -> "환각 필터('${original.take(20)}')"
+                    }
+                    LogBus.log(TAG, "청크 건너뜀($reason) pos=${item.capturePositionMs}ms")
                     status(gen, "listening", "듣는 중...")
                 }
                 return
@@ -515,6 +521,7 @@ class ExoPcmSubtitleEngine(
             val deduped = OverlapTextDedup.removeOverlap(lastOriginalText, original)
             lastOriginalText = original
             if (deduped.isBlank()) {
+                LogBus.log(TAG, "청크 건너뜀(오버랩 중복) pos=${item.capturePositionMs}ms")
                 status(gen, "listening", "듣는 중...")
                 return
             }
@@ -524,7 +531,9 @@ class ExoPcmSubtitleEngine(
             latestSeq.set(seq)
 
             // 원문 먼저 표시 (번역을 기다리지 않는다)
-            deliver(gen, deduped, "", isFinal = false)
+            if (hybridRunner == null) {
+                deliver(gen, deduped, "", isFinal = false)
+            }
 
             // 번역(TexTra 우선 → Google 폴백)은 별도 번역 루프로 넘기고
             // 워커는 곧바로 다음 청크 STT 를 처리한다.

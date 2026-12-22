@@ -29,6 +29,7 @@ object HybridTranslationPolicy {
     /** 2차(온라인 개선) 및 단일 온라인 번역의 최대 대기(ms) — 3,200ms 이하. */
     const val SECOND_PASS_TIMEOUT_MS = 3_200L
     const val ONLINE_TIMEOUT_MS = 3_200L
+    const val EDGE_GRACE_MS = 300L
 
     enum class Engine(val label: String) {
         TEXTTRA("TexTra"),

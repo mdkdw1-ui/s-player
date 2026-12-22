@@ -12,7 +12,7 @@ object LiveSttPolicy {
     const val MAX_QUEUE_AGE_MS = 12_000L
 
     /** 문장 최소 길이(1.0x 타임라인 ms) — v0.9.7: 900→800. */
-    const val MIN_CHUNK_MS = 800L
+    const val MIN_CHUNK_MS = 550L
 
     /** 1.0x 기준 최대 청크 길이. */
     const val BASE_MAX_CHUNK_MS = 5500L
@@ -29,10 +29,10 @@ object LiveSttPolicy {
     const val VAD_FRAME_MS = 20L
 
     /** 발화 종료로 보는 묵음 길이(ms) — 450→220(v0.9.5) → 120ms(v0.9.7) 로 줄여 자막 지연을 줄였다. */
-    const val SILENCE_FLUSH_MS = 120L
+    const val SILENCE_FLUSH_MS = 100L
 
     /** 다음 청크 앞머리에 붙이는 오버랩/프리롤(ms). */
-    const val OVERLAP_MS = 250L
+    const val OVERLAP_MS = 160L
 
     /** 저볼륨 AGC 후 발화 판정 기준 RMS(기본값). */
     const val SPEECH_RMS_THRESHOLD = 0.015f
@@ -41,10 +41,10 @@ object LiveSttPolicy {
     const val SYNC_QUEUE_CAPACITY = 4
 
     /** 큐에서 이보다 오래 기다린 발화는 영상과 너무 벌어지므로 건너뛴다. */
-    const val SYNC_QUEUE_MAX_AGE_MS = 4500L
+    const val SYNC_QUEUE_MAX_AGE_MS = 3000L
 
     /** 1.0x 타임라인 기준 실시간 최대 청크 길이(ms) — 5.5초 → 2.8초(v0.9.5) → 2.2초(v0.9.7)로 줄여 자막 표시를 앞당긴다. */
-    const val SYNC_BASE_MAX_CHUNK_MS = 2200L
+    const val SYNC_BASE_MAX_CHUNK_MS = 1400L
 
     /** 고배속에서도 1.0x 환산 실시간 청크가 이보다 길어지지 않게 하는 상한. */
     const val SYNC_HARD_MAX_CHUNK_MS = 6000L

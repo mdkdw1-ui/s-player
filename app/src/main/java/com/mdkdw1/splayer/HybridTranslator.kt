@@ -1,6 +1,8 @@
 package com.mdkdw1.splayer
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withTimeoutOrNull
 
 /** v0.9.9: 하이브리드 번역 1단계 결과. */
@@ -54,7 +56,8 @@ class HybridTranslationRunner(
     private val texTraAvailable: () -> Boolean,
     private val cache: TranslationCache = TranslationCache(),
     private val secondPassTimeoutMs: Long = HybridTranslationPolicy.SECOND_PASS_TIMEOUT_MS,
-    private val clock: () -> Long = System::currentTimeMillis
+    private val clock: () -> Long = System::currentTimeMillis,
+    private val edgeGraceMs: Long = 0L
 ) {
 
     /**
@@ -106,7 +109,40 @@ class HybridTranslationRunner(
 
         var localMs = -1L
         var localAttempted = false
-        if (plan.localFirst) {
+        val useEdgeGrace = plan.localFirst && plan.secondPass && edgeGraceMs > 0L && edgeEligible && !edgeOpen
+        if (useEdgeGrace) {
+            localAttempted = true
+            val graceResult: HybridFirstStage? = coroutineScope {
+                val localDeferred = async {
+                    val t0 = clock()
+                    val r = try { localTranslate(trimmed, tgt, source)?.trim()?.ifBlank { null } } catch (e: CancellationException) { throw e } catch (_: Throwable) { null }
+                    Pair(r, (clock() - t0).coerceAtLeast(0L))
+                }
+                val edgeDeferred = async {
+                    val t0 = clock()
+                    val r = try {
+                        withTimeoutOrNull(edgeGraceMs) {
+                            if (safeEdgeCircuitOpen()) null else edgeTranslate(trimmed, tgt, source)?.trim()?.ifBlank { null }
+                        }
+                    } catch (e: CancellationException) { throw e } catch (_: Throwable) { null }
+                    Pair(r, (clock() - t0).coerceAtLeast(0L))
+                }
+                val (edgeText, edgeElapsed) = edgeDeferred.await()
+                if (!edgeText.isNullOrBlank()) {
+                    localDeferred.cancel()
+                    cache.put(cacheKey, edgeText)
+                    HybridFirstStage(edgeText, false, -1L, edgeElapsed, HybridTranslationPolicy.Engine.EDGE.label, false, false, true)
+                } else {
+                    val (localText, localElapsed) = localDeferred.await()
+                    localMs = localElapsed
+                    if (!localText.isNullOrBlank()) {
+                        try { onFirstPass(localText) } catch (e: CancellationException) { throw e } catch (_: Throwable) {}
+                        HybridFirstStage(localText, true, localElapsed, -1L, "로컬", false, true, true)
+                    } else null
+                }
+            }
+            if (graceResult != null) return graceResult
+        } else if (plan.localFirst) {
             localAttempted = true
             val started = clock()
             val local = try {
@@ -256,7 +292,8 @@ object HybridTranslator {
                 TexTraTranslator.translate(text, target, source)
             },
             texTraAvailable = { TexTraTranslator.isAvailable() },
-            cache = Translator.cache
+            cache = Translator.cache,
+            edgeGraceMs = HybridTranslationPolicy.EDGE_GRACE_MS
         )
     }
 }

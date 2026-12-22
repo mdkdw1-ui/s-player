@@ -14,7 +14,11 @@ import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
 import android.webkit.WebChromeClient
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import java.io.ByteArrayInputStream
+import java.util.Locale
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -238,7 +242,7 @@ fun WebViewBox(
         if (adBlockEnabled) {
             // 이미 열려 있는 missav 페이지라면 ON 전환 즉시 스크립트 차단을 적용한다.
             val cur = currentPageUrlRef.get()
-            if (cur?.contains("missav") == true) {
+            if (cur != null && WebUrlUtils.isHttpUrl(cur)) {
                 try {
                     wv.evaluateJavascript(AD_BLOCK_JS, null)
                 } catch (_: Throwable) {
@@ -333,7 +337,10 @@ fun WebViewBox(
                     loadsImagesAutomatically = true
                     blockNetworkImage = false
                     textZoom = 100
-                    javaScriptCanOpenWindowsAutomatically = true
+                    allowContentAccess = true
+                    allowFileAccess = false
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) safeBrowsingEnabled = true
+                    javaScriptCanOpenWindowsAutomatically = false
                     // target="_blank" / popup 도 onCreateWindow 로 받아 현재 WebView 에서 연다
                     setSupportMultipleWindows(true)
 
@@ -386,13 +393,18 @@ fun WebViewBox(
                         resultMsg: Message?
                     ): Boolean {
                         val parent = view ?: return false
+                        if (adBlockEnabledState.value && !isUserGesture) {
+                            logBlocked("자동 팝업", "(no-gesture)")
+                            return false
+                        }
                         try {
                             val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
                             // 임시 WebView 로 새 창의 목표 URL 을 받아 현재 WebView 에서 연다.
                             // (같은 WebView 를 transport 에 넣는 방식은 기기/버전에 따라 동작이 갈릴 수 있어
                             //  임시 WebView 의 onPageStarted/shouldOverrideUrlLoading 에서 URL 을 가로채 전달한다.)
                             val popup = WebView(parent.context)
-                            popup.settings.javaScriptEnabled = true
+                            popup.settings.javaScriptEnabled = false
+                            popup.settings.allowFileAccess = false
                             popup.webViewClient = object : WebViewClient() {
                                 private var forwarded = false
 
@@ -495,7 +507,7 @@ fun WebViewBox(
                         reportNav(view)
 
                         // ★ 광고 차단 ON 일 때만 missav 등 광고 스크립트 사전 차단 JS 주입
-                        if (adBlockEnabledState.value && url?.contains("missav") == true) {
+                        if (adBlockEnabledState.value && url != null && WebUrlUtils.isHttpUrl(url)) {
                             view?.evaluateJavascript(AD_BLOCK_JS, null)
                         }
                     }
@@ -504,6 +516,9 @@ fun WebViewBox(
                         super.onPageFinished(view, url)
                         url?.let { onUrlChanged(it) }
                         onLog("page finished: $url")
+                        if (adBlockEnabledState.value && url != null && WebUrlUtils.isHttpUrl(url)) {
+                            view?.evaluateJavascript(AD_BLOCK_JS, null)
+                        }
                         view?.injectAudioCaptureScript()
                         reportNav(view)
                     }
@@ -520,16 +535,18 @@ fun WebViewBox(
                                     emitMediaUrl(u)
                                 } else if (AdBlockPolicy.shouldBlockRequest(u, request.isForMainFrame, adBlockEnabledState.value)) {
                                     logBlocked("광고", u)
-                                    return android.webkit.WebResourceResponse(
-                                        "text/plain",
-                                        "utf-8",
-                                        200,
-                                        "OK",
-                                        mapOf(
-                                            "Cache-Control" to "no-store",
-                                            "Access-Control-Allow-Origin" to "*"
-                                        ),
-                                        java.io.ByteArrayInputStream(ByteArray(0))
+                                    val lp = u.substringBefore('#').substringBefore('?').lowercase(Locale.US)
+                                    val bm = when {
+                                        lp.endsWith(".js") || lp.endsWith(".mjs") -> "application/javascript"
+                                        lp.endsWith(".css") -> "text/css"
+                                        lp.endsWith(".svg") -> "image/svg+xml"
+                                        lp.endsWith(".gif") || lp.endsWith(".png") || lp.endsWith(".jpg") || lp.endsWith(".jpeg") || lp.endsWith(".webp") -> "image/gif"
+                                        else -> "text/plain"
+                                    }
+                                    return WebResourceResponse(
+                                        bm, "utf-8", 200, "OK",
+                                        mapOf("Cache-Control" to "no-store", "Access-Control-Allow-Origin" to "*"),
+                                        ByteArrayInputStream(ByteArray(0))
                                     )
                                 }
                             }
@@ -556,13 +573,22 @@ fun WebViewBox(
                         onLog("web error $errorCode: $description @ $failingUrl")
                     }
 
+                    override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+                        val crashed = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) detail?.didCrash() == true else false
+                        onLogState.value("⚠️ 웹 렌더러 종료됨 (crash=$crashed) — 앱 보호 처리")
+                        try { (view?.parent as? ViewGroup)?.removeView(view) } catch (_: Throwable) {}
+                        try { view?.destroy() } catch (_: Throwable) {}
+                        if (webView === view) webView = null
+                        return true
+                    }
+
                     override fun shouldOverrideUrlLoading(
                         view: WebView?, request: WebResourceRequest?
                     ): Boolean {
                         val target = request?.url?.toString() ?: return false
 
                         // ===== v0.9.5: 광고 차단 ON/OFF 정책 (광고 도메인·팝업 리다이렉트 차단, OFF 면 모두 허용) =====
-                        if (AdBlockPolicy.shouldBlockNavigation(target, adBlockEnabledState.value)) {
+                        if (AdBlockPolicy.shouldBlockRedirect(target, adBlockEnabledState.value, currentPageUrlRef.get())) {
                             logBlocked("광고 이동", target)
                             return true  // 로드 차단
                         }
@@ -661,78 +687,73 @@ private fun Context.findActivity(): Activity? {
 private val AD_BLOCK_JS = """
 (function() {
   try {
-    // window.open 차단
-    window.open = function() {
-      console.log('[ADBLOCK] window.open 차단');
-      return null;
-    };
-
-    // location 변경 후킹 (외부 도메인 이동 차단)
-    var origAssign = location.assign;
-    var origReplace = location.replace;
-    var allowed = ['missav.ws', 'missav01.com', 'missav.ai', 'missav.com'];
-
-    function checkUrl(url) {
-      if (!url) return false;
-      for (var i = 0; i < allowed.length; i++) {
-        if (url.indexOf(allowed[i]) !== -1) return false;
-      }
-      return true;  // 차단 대상
+    if (window.__splayerAdBlockInstalled) {
+      if (window.__splayerAdSweep) window.__splayerAdSweep();
+      return;
     }
-
-    try {
-      Object.defineProperty(location, 'href', {
-        set: function(url) {
-          if (checkUrl(url)) {
-            console.log('[ADBLOCK] href 이동 차단: ' + url);
-          } else {
-            window.location.href = url;
+    window.__splayerAdBlockInstalled = true;
+    var TWO_LEVEL = {'co.kr':1,'or.kr':1,'go.kr':1,'ac.kr':1,'ne.kr':1,'co.jp':1,'or.jp':1,'go.jp':1,'ac.jp':1,'ne.jp':1,'com.cn':1,'net.cn':1,'org.cn':1,'gov.cn':1,'com.au':1,'co.uk':1,'org.uk':1,'com.tw':1,'com.hk':1,'com.sg':1};
+    var AD_HOSTS = ['doubleclick.net','googlesyndication.com','googleadservices.com','adservice.google.com','adnxs.com','popads.net','popcash.net','popmyads.com','popunder.ru','exoclick.com','exosrv.com','magsrv.com','juicyads.com','trafficjunky.','trafficstars.com','traffichaus.com','trafficfactory.com','yllix.com','adsterra.com','propellerads.com','propellerclick.com','hilltopads.','onclickads.net','onclkds.com','clickadu.com','mgid.com','adskeeper.com','taboola.com','outbrain.com','tsyndicate.com','ad-maven.com','admaven.com','revcontent.com','realsrv.com','ero-advertising.com','bidgear.com','a-ads.com','galaksion.com','richads.com','pushground.com','evadav.com','monetag.com','inpagepush.com','acscdn.com','adcash.com','adreactor.com','plugrush.com','pemsrv.com','highperformanceformat.com','highcpmgate.com','effectivegatecpm.com','profitableratecpm.com','topcreativeformat.com','diffusedpassionquaking.com','rmhfrtnd.com','mnaspm.com','reebr.com','chaturbate.com','stripchat.com','bongacams.com','livejasmin.com','cam4.com','myfreecams.com','xlovecam.com','mc.yandex.ru'];
+    var TRAPS = ['/pop?url=','/popup','/popunder','/pop.js','/popunder.js','/adserver','/adbanner','/banner_ad','/pagead/','/prebid','/click?','/go?','/redirect?','/redir?','/clk?','/out?','zoneid=','popunder=','click_id=','clickid=','aff_id=','affid=','subid='];
+    var TRUSTED = ['google.com','youtube.com','youtu.be','naver.com','microsoft.com','apple.com','kakao.com','github.com'];
+    function reg(h){if(!h)return'';var p=h.toLowerCase().replace(/\.+$/,'').split('.');if(p.length<=2)return p.join('.');var l2=p.slice(-2).join('.');return(TWO_LEVEL[l2]&&p.length>=3)?p.slice(-3).join('.'):l2;}
+    function hostOf(u){try{return new URL(u,location.href).hostname.toLowerCase();}catch(e){return'';}}
+    function sameSite(u){var t=hostOf(u);return !t||reg(t)===reg(location.hostname);}
+    function isTrusted(h){for(var i=0;i<TRUSTED.length;i++){var d=TRUSTED[i];if(h===d||h.endsWith('.'+d))return true;}return false;}
+    function isAd(u){if(!u)return false;var low=String(u).toLowerCase(),h=hostOf(u);if(h){for(var i=0;i<AD_HOSTS.length;i++)if(h.indexOf(AD_HOSTS[i])!==-1)return true;}for(var j=0;j<TRAPS.length;j++)if(low.indexOf(TRAPS[j])!==-1)return true;return false;}
+    function hasMedia(el){return !!(el&&(el.tagName==='VIDEO'||el.tagName==='AUDIO'||(el.querySelector&&el.querySelector('video,audio'))));}
+    try{window.open=function(){return null;};}catch(e){}
+    function injectCss(){
+      try{
+        if(document.getElementById('splayer-adblock-css'))return;
+        var st=document.createElement('style');st.id='splayer-adblock-css';
+        st.textContent='ins.adsbygoogle,[id^="div-gpt-ad"],[id^="google_ads_"],[class*="popunder"],.ad-banner,.ads-banner,.ad-container,.ad-wrapper,.ad-overlay,iframe[src*="doubleclick"],iframe[src*="googlesyndication"],iframe[src*="exoclick"],iframe[src*="exosrv"],iframe[src*="magsrv"],iframe[src*="juicyads"],iframe[src*="popads"],iframe[src*="adsterra"],iframe[src*="tsyndicate"],iframe[src*="trafficjunky"],iframe[src*="realsrv"],iframe[src*="ad-maven"],iframe[src*="propellerads"],iframe[src*="hilltopads"],iframe[src*="clickadu"],iframe[src*="bidgear"]{display:none!important;visibility:hidden!important;pointer-events:none!important;}';
+        (document.head||document.documentElement).appendChild(st);
+      }catch(e){}
+    }
+    document.addEventListener('click',function(e){
+      try{
+        var t=e.target,a=t&&t.closest?t.closest('a[href]'):null;
+        if(a&&a.href){
+          var s=sameSite(a.href),h=hostOf(a.href);
+          if((!e.isTrusted&&(a.target==='_blank'||(!s&&!isTrusted(h))))||(!s&&!isTrusted(h)&&isAd(a.href))){
+            e.preventDefault();e.stopPropagation();return false;
           }
         }
-      });
-    } catch (e) {}
-
-    // 클릭 하이재킹 방지 (a 태그 광고)
-    document.addEventListener('click', function(e) {
-      var a = e.target.closest && e.target.closest('a');
-      if (a && a.href && checkUrl(a.href)) {
-        console.log('[ADBLOCK] 링크 차단: ' + a.href);
-        e.preventDefault();
-        e.stopPropagation();
-        return false;
-      }
-    }, true);
-
-    // 광고 overlay 자동 제거 (주기적)
-    setInterval(function() {
-      // 일반적인 광고 overlay 셀렉터
-      var adSelectors = [
-        '[class*="popup"]',
-        '[class*="overlay"]',
-        '[id*="popup"]',
-        '[id*="ad-"]',
-        '[class*="ad-wrap"]',
-        'iframe[src*="ad"]',
-        'iframe[src*="pop"]',
-      ];
-      adSelectors.forEach(function(sel) {
-        document.querySelectorAll(sel).forEach(function(el) {
-          if (el.style && !el.__adblockChecked) {
-            el.__adblockChecked = true;
-            var src = (el.src || '') + (el.href || '');
-            for (var i = 0; i < allowed.length; i++) {
-              if (src.indexOf(allowed[i]) !== -1) return;  // missav 자체는 유지
+        if(t&&!hasMedia(t)&&window.getComputedStyle){
+          var cs=getComputedStyle(t),z=parseInt(cs.zIndex,10)||0;
+          if((cs.position==='fixed'||cs.position==='absolute')&&z>=999){
+            var r=t.getBoundingClientRect(),op=parseFloat(cs.opacity),bg=cs.backgroundColor||'';
+            var tr=(op<=0.05)||bg==='transparent'||bg==='rgba(0, 0, 0, 0)';
+            if(tr&&((t.innerText||'').trim().length===0)&&r.width>=window.innerWidth*0.6&&r.height>=window.innerHeight*0.5){
+              t.remove();e.preventDefault();e.stopPropagation();return false;
             }
-            // 3초 후 제거 (깜빡임 방지)
-            setTimeout(function() { if (el.parentNode) el.style.display = 'none'; }, 100);
           }
-        });
-      });
-    }, 2000);
-
-    console.log('[ADBLOCK] 활성화');
-  } catch (e) {
-    console.log('[ADBLOCK] 실패: ' + e);
-  }
+        }
+      }catch(err){}
+    },true);
+    function sweep(){
+      injectCss();
+      try{var fr=document.querySelectorAll('iframe[src]');for(var i=0;i<fr.length;i++)if(isAd(fr[i].src))fr[i].remove();}catch(e){}
+      try{
+        var vw=window.innerWidth||0,vh=window.innerHeight||0;
+        if(vw>0&&vh>0){
+          var ns=document.querySelectorAll('div,a,section');
+          for(var j=0;j<ns.length;j++){
+            var el=ns[j];if(el.__spOk||!el.style)continue;
+            var pos=el.style.position;if(pos!=='fixed'&&pos!=='absolute')continue;
+            if((parseInt(el.style.zIndex,10)||0)<999)continue;
+            if(hasMedia(el)){el.__spOk=true;continue;}
+            var r=el.getBoundingClientRect();
+            if(r.width>=vw*0.6&&r.height>=vh*0.5){
+              var cs=getComputedStyle(el),op=parseFloat(cs.opacity),bg=cs.backgroundColor||'';
+              if(((op<=0.05)||bg==='transparent'||bg==='rgba(0, 0, 0, 0)')&&((el.innerText||'').trim().length===0))el.remove();
+            }
+          }
+        }
+      }catch(e){}
+    }
+    window.__splayerAdSweep=sweep;sweep();setInterval(sweep,2000);
+  }catch(e){console.log('[ADBLOCK] fail: '+e);}
 })();
 """.trimIndent()

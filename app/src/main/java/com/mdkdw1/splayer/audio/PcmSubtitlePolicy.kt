@@ -21,16 +21,16 @@ object PcmSubtitlePolicy {
     const val SAMPLE_RATE = 16000
 
     /** 청크 최소 길이(ms) — 이보다 짧으면 묵음이 와도 아직 보내지 않는다(v0.9.7: 1000→800). */
-    const val MIN_CHUNK_MS = 800L
+    const val MIN_CHUNK_MS = 500L
 
     /** 청크 최대 길이(ms) — 말이 계속 이어져도 이 길이에서 자른다(v0.9.7: 2200→2000). */
-    const val MAX_CHUNK_MS = 2000L
+    const val MAX_CHUNK_MS = 1300L
 
     /** 이만큼 묵음이 이어지고 최소 길이를 넘겼으면 즉시 전송(v0.9.7: 180→120). */
-    const val SILENCE_FLUSH_MS = 120L
+    const val SILENCE_FLUSH_MS = 100L
 
     /** 직전 청크와 겹쳐 보내는 앞머리 길이(오버랩/프리롤 공용 history ring). */
-    const val OVERLAP_MS = 250L
+    const val OVERLAP_MS = 160L
 
     /** VAD 프레임 길이(ms). */
     const val VAD_FRAME_MS = 20L
@@ -70,10 +70,10 @@ object PcmSubtitlePolicy {
     const val QUEUE_CAPACITY = 2
 
     /** 큐에서 이보다 오래 기다린 청크는 영상과 너무 벌어지므로 건너뛴다. */
-    const val MAX_QUEUE_AGE_MS = 4500L
+    const val MAX_QUEUE_AGE_MS = 3000L
 
     /** 자막 표시 후 이만큼 새 결과가 없으면 자막을 비운다(말이 멈춘 뒤 잔상 방지). */
-    const val HIDE_AFTER_IDLE_MS = 6_000L
+    const val HIDE_AFTER_IDLE_MS = 4_500L
 
     /** 워커가 큐가 빈 상태에서 깨어 확인하는 주기(ms). */
     const val IDLE_POLL_MS = 200L

@@ -54,13 +54,11 @@ fun WebView.injectAudioCaptureScript() {
           }
         }
 
+        window.__splayerAttachAudio = tryAttach;
         function scanAll() {
           var vids = document.querySelectorAll('video');
-          var found = false;
-          for (var i = 0; i < vids.length; i++) {
-            if (tryAttach(vids[i])) found = true;
-          }
-          return found;
+          notifyFound(vids.length > 0);
+          return vids.length > 0;
         }
 
         function rescan() {
@@ -81,14 +79,14 @@ fun WebView.injectAudioCaptureScript() {
         }, 1000);
 
         window.__splayerSetSpeed = function(s) {
-          var v = document.querySelector('video');
-          if (v) v.playbackRate = s;
+          var els = document.querySelectorAll('video, audio');
+          for (var i = 0; i < els.length; i++) els[i].playbackRate = s;
         };
 
         // ===== 미디어 스트림 URL 감지 (.m3u8 / .mp4 등) → 앱 내 무음 자막 플레이어로 원탭 전환 =====
         try {
           var reportedMedia = {};
-          var mediaExtRe = new RegExp('\\.(m3u8|mp4|m4v|webm|mkv|mov|m4a|mp3|ogg|oga|opus|aac|3gp)$');
+          var mediaExtRe = new RegExp('\\.(m3u8|mpd|mp4|m4v|webm|mkv|mov|m4a|mp3|ogg|oga|opus|aac|3gp)$');
           function isMediaStreamUrl(u) {
             if (!u || typeof u !== 'string') return false;
             var s = u.split('#')[0].split('?')[0].toLowerCase();
@@ -117,7 +115,7 @@ fun WebView.injectAudioCaptureScript() {
           }
           window.__splayerScanMedia = scanMedia;
           scanMedia();
-          setInterval(scanMedia, 2000);
+          setInterval(scanMedia, 2500);
           log('미디어 URL 감지 활성화');
         } catch (e) {
           log('미디어 URL 감지 실패: ' + e);
