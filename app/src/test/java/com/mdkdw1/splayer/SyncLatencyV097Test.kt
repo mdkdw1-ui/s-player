@@ -60,36 +60,36 @@ class SyncLatencyV097Test {
     // ===== 1) 청킹 시점 수치 비교 (v0.9.6 → v0.9.7) =====
 
     @Test
-    fun silenceFlush_is120ms_soChunkIs60msFasterThanV096() {
+    fun silenceFlush_is100ms_soChunkIs80msFasterThanV096() {
         val chunker = PcmSubtitleChunker()
         val chunks = chunker.feed(concat(speech(1100), silence(400)))
         assertEquals(1, chunks.size)
-        // v0.9.6: 1100 + 180 = 1280ms → v0.9.7: 1100 + 120 = 1220ms
-        assertEquals(1220L, chunks[0].durationMs)
-        assertEquals(60L, 1280L - chunks[0].durationMs)
+        // v0.9.6: 1100 + 180 = 1280ms → 현재 정책: 1100 + 100 = 1200ms
+        assertEquals(1200L, chunks[0].durationMs)
+        assertEquals(80L, 1280L - chunks[0].durationMs)
     }
 
     @Test
-    fun shortUtterance_flushesAt800msInsteadOf1000ms() {
+    fun shortUtterance_flushesAfter100msSilenceAt600ms() {
         val chunker = PcmSubtitleChunker()
         val chunks = chunker.feed(concat(speech(500), silence(3000)))
         assertEquals(1, chunks.size)
-        // v0.9.6: 최소 1.0초까지 대기 → v0.9.7: 0.8초에서 전송 (200ms 단축)
-        assertEquals(800L, chunks[0].durationMs)
-        assertEquals(200L, 1000L - chunks[0].durationMs)
+        // 최소 청크 500ms + 묵음 플러시 100ms → 600ms 에서 전송 (v0.9.6 의 1.0초보다 400ms 단축)
+        assertEquals(600L, chunks[0].durationMs)
+        assertEquals(400L, 1000L - chunks[0].durationMs)
         assertEquals(500L, chunks[0].speechMs)
     }
 
     @Test
-    fun continuousSpeech_firstChunkAt2000msInsteadOf2200ms() {
+    fun continuousSpeech_firstChunkAt1300ms() {
         val chunker = PcmSubtitleChunker()
         val chunks = chunker.feed(speech(6000))
         assertTrue(chunks.isNotEmpty())
-        // v0.9.6: 2200ms → v0.9.7: 2000ms (첫 자막 200ms 단축)
-        assertEquals(2000L, chunks[0].durationMs)
-        assertEquals(200L, 2200L - chunks[0].durationMs)
-        // 두 번째 청크도 2000ms+오버랩 250ms
-        assertEquals(2250L, chunks[1].durationMs)
+        // v0.9.6: 2200ms → 현재 정책: 최대 청크 1300ms
+        assertEquals(1300L, chunks[0].durationMs)
+        assertEquals(900L, 2200L - chunks[0].durationMs)
+        // 두 번째 청크도 1300ms + 오버랩 160ms
+        assertEquals(1460L, chunks[1].durationMs)
     }
 
     // ===== 2) Groq 429 는 대기 없이 다음 청크로 =====
@@ -258,11 +258,11 @@ class SyncLatencyV097Test {
     // ===== 6) 병합 대기 문맥의 시간 창은 그대로(정확도 유지) =====
 
     @Test
-    fun sentenceContext_policyDefaultsUnchanged_forQuality() {
+    fun sentenceContext_policyDefaults_forQuality() {
         assertEquals(4_500L, SentenceContextPolicy.DEFAULT_WINDOW_MS)
         assertEquals(320, SentenceContextPolicy.DEFAULT_MAX_COMBINED_CHARS)
-        // 오버랩은 정확도 보호를 위해 종전 250ms 유지
-        assertEquals(250L, PcmSubtitlePolicy.OVERLAP_MS)
+        // 오버랩은 지연 개선 정책(160ms)을 따른다
+        assertEquals(160L, PcmSubtitlePolicy.OVERLAP_MS)
         // 실시간 번역 타임아웃 기본값
         assertEquals(3_200L, PcmSubtitlePolicy.TRANSLATION_TIMEOUT_MS)
     }

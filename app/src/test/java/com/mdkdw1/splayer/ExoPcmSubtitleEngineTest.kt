@@ -153,9 +153,9 @@ class ExoPcmSubtitleEngineTest {
         assertTrue(h.statuses.any { it.stage == "transcribing" })
         assertTrue(h.statuses.any { it.stage == "translating" })
         assertEquals(1, h.segments.size)
-        // v0.9.7: 1.1초 말 + 120ms 묵음 플러시 + 직전 250ms 프리롤 = 1470ms 청크 → 시작점 = 완료 위치 - 1470ms
-        // (첫 청크는 429로 건너뛰었으므로 두 번째 청크에는 프리롤 250ms가 붙는다)
-        assertEquals(12345L - (250L + 1100L + 120L), h.segments[0].startMs)
+        // 현재 정책: 1.1초 말 + 100ms 묵음 플러시 + 직전 160ms 프리롤 = 1360ms 청크 → 시작점 = 완료 위치 - 1360ms
+        // (첫 청크는 429로 건너뛰었으므로 두 번째 청크에는 프리롤 160ms가 붙는다)
+        assertEquals(12345L - (PcmSubtitlePolicy.OVERLAP_MS + 1100L + PcmSubtitlePolicy.SILENCE_FLUSH_MS), h.segments[0].startMs)
         assertEquals(12345L, h.segments[0].endMs)
         h.engine.close()
     }
@@ -645,8 +645,8 @@ class ExoPcmSubtitleEngineTest {
         h.engine.pushSamples(chunkAudio())
         assertTrue(awaitUntil { h.cues.any { it.isFinal } })
         assertEquals(1, h.segments.size)
-        // chunkAudio() = 1.1초 말 + 120ms 묵음 플러시 = 1220ms 청크
-        assertEquals(20_000L - 1220L, h.segments[0].startMs)
+        // chunkAudio() = 1.1초 말 + 100ms 묵음 플러시 = 1200ms 청크
+        assertEquals(20_000L - (1100L + PcmSubtitlePolicy.SILENCE_FLUSH_MS), h.segments[0].startMs)
         assertEquals(20_000L, h.segments[0].endMs)
         h.engine.close()
     }
