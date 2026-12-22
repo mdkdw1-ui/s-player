@@ -74,7 +74,11 @@ class LiveSttEngine(
     /** Groq API 키 공급자(테스트 주입용). */
     private val apiKeyProvider: () -> String = { BuildConfig.GROQ_API_KEY },
     /** v0.9.7: 번역 한 건의 최대 대기(ms). 넘으면 원문을 유지하고 다음 발화로 넘어간다. */
-    private val translationTimeoutMs: Long = PcmSubtitlePolicy.TRANSLATION_TIMEOUT_MS
+    private val translationTimeoutMs: Long = PcmSubtitlePolicy.TRANSLATION_TIMEOUT_MS,
+    /** v0.9.9: 하이브리드 2단계 번역 러너(null 이면 기존 translateFn 경로 — 기존 테스트/하위 호환). */
+    private val hybridRunner: HybridTranslationRunner? = null,
+    /** v0.9.9: 번역 방식(하이브리드/온라인/로컬). */
+    private val translationModeProvider: () -> TranslationMode = { TranslationMode.HYBRID }
 ) {
     companion object {
         private const val TAG = "LiveSttEngine"
@@ -514,8 +518,66 @@ class LiveSttEngine(
         val sourceText = merge?.combinedText ?: job.original
 
         // v0.9.7: 번역은 별도 코루틴으로 돌리고 [translationTimeoutMs] 안에 끝나지 않으면 기다리지 않는다.
+        val translateStartedAt = clock()
+        var hybridFirst: HybridFirstStage? = null
         val translated = if (job.actualSource != "auto" && job.actualSource == job.targetLang) {
             sourceText
+        } else if (hybridRunner != null) {
+            // v0.9.9: 하이브리드 2단계 — 로컬(ML Kit) 즉시 1차(onFirstPass) → 온라인 2차 교체는 번역 루프 밖에서 비동기.
+            val mode = try {
+                translationModeProvider()
+            } catch (_: Throwable) {
+                TranslationMode.HYBRID
+            }
+            val firstBudget = if (translationTimeoutMs > 0L) {
+                translationTimeoutMs + LocalTranslatePolicy.TRANSLATE_TIMEOUT_MS
+            } else {
+                0L
+            }
+            val deferred = scope.async {
+                try {
+                    hybridRunner.translateFirst(sourceText, job.targetLang, job.actualSource, mode) { firstText ->
+                        // 1차 결과를 즉시 표시(같은 세대·최신 seq 일 때만)
+                        if (isCurrentGen(job.generation) && latestSeq.get() == job.seq && firstText.isNotBlank()) {
+                            safeOnResult(sourceText, firstText, false)
+                            if (FloatingSubtitleService.isRunning) {
+                                try {
+                                    FloatingSubtitleService.updateCue(
+                                        sourceText,
+                                        firstText,
+                                        isFinal = false,
+                                        replacesPrevious = merge != null
+                                    )
+                                } catch (_: Throwable) {
+                                }
+                            }
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    LogBus.log(TAG, "하이브리드 1차 실패(원문 유지): ${e.message}")
+                    null
+                }
+            }
+            val result = if (firstBudget > 0L) {
+                try {
+                    withTimeoutOrNull(firstBudget) { deferred.await() }
+                } catch (e: CancellationException) {
+                    if (!isCurrentGen(job.generation)) throw e
+                    null
+                }
+            } else {
+                deferred.await()
+            }
+            if (result == null) {
+                deferred.cancel()
+                LogBus.log(TAG, "번역 시간 초과(${firstBudget}ms) — 원문 유지하고 다음 발화로 (seq=${job.seq})")
+                sourceText
+            } else {
+                hybridFirst = result
+                result.text.ifBlank { sourceText }
+            }
         } else {
             val deferred = scope.async {
                 try {
@@ -549,6 +611,28 @@ class LiveSttEngine(
 
         // 이전 발화의 늦은 번역 결과는 최신 원문 자막을 덮어쓰지 않는다.
         if (latestSeq.get() == job.seq) {
+            val first = hybridFirst
+            if (first != null) {
+                val hasSecond = first.needsSecondPass
+                val diag = HybridTranslationPolicy.formatDiag(
+                    first.localFirstMs,
+                    when {
+                        hasSecond -> "대기"
+                        first.cached -> "캐시"
+                        else -> first.engineLabel
+                    },
+                    if (hasSecond) -1L else first.onlineMs,
+                    when {
+                        hasSecond -> "대기"
+                        first.cached -> "캐시"
+                        else -> "아니오"
+                    }
+                )
+                LogBus.log(
+                    TAG,
+                    "자막 표시 seq=${job.seq} | 인식→표시 ${(clock() - job.arrivedAtMs).coerceAtLeast(0L)}ms | 번역 ${clock() - translateStartedAt}ms | $diag | 문맥결합=${merge != null}"
+                )
+            }
             safeOnResult(sourceText, translated, true)
             if (FloatingSubtitleService.isRunning) {
                 try {
@@ -581,6 +665,90 @@ class LiveSttEngine(
             )
         } else {
             sentenceTracker.clear()
+        }
+
+        // v0.9.9: 로컬 1차 성공(HYBRID) → 온라인 2차(Edge → Google)를 비동기로 실행해
+        // 유의미하게 다르고 아직 최신일 때만 같은 줄을 제자리 교체한다. 번역 루프(다음 발화)는 막지 않는다.
+        val runner = hybridRunner
+        val firstForRefine = hybridFirst
+        if (runner != null && firstForRefine != null && firstForRefine.needsSecondPass) {
+            val jobGen = job.generation
+            val jobSeq = job.seq
+            val jobTarget = job.targetLang
+            val jobSource = job.actualSource
+            val localText = translated
+            scope.launch {
+                val ref = try {
+                    runner.refine(sourceText, jobTarget, jobSource, localText)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    HybridRefinement(null, "", 0L, false, "예외: ${e.message}")
+                }
+                if (!isCurrentGen(jobGen) || latestSeq.get() != jobSeq) {
+                    LogBus.log(
+                        TAG,
+                        "seq=$jobSeq " + HybridTranslationPolicy.formatDiag(
+                            firstForRefine.localFirstMs,
+                            ref.engineLabel.ifBlank { "-" },
+                            ref.elapsedMs,
+                            "폐기(seq 변경)"
+                        )
+                    )
+                    return@launch
+                }
+                val refinedText = ref.translated
+                if (refinedText.isNullOrBlank()) {
+                    LogBus.log(
+                        TAG,
+                        "seq=$jobSeq " + HybridTranslationPolicy.formatDiag(
+                            firstForRefine.localFirstMs,
+                            ref.engineLabel.ifBlank { "실패" },
+                            ref.elapsedMs,
+                            "실패·1차 유지"
+                        )
+                    )
+                    return@launch
+                }
+                if (!ref.refined) {
+                    LogBus.log(
+                        TAG,
+                        "seq=$jobSeq " + HybridTranslationPolicy.formatDiag(
+                            firstForRefine.localFirstMs,
+                            ref.engineLabel,
+                            ref.elapsedMs,
+                            "아니오(동일)"
+                        )
+                    )
+                    return@launch
+                }
+                // 제자리 교체 — 같은 원문·같은 seq 를 최신 고품질 번역으로 갱신
+                safeOnResult(sourceText, refinedText, true)
+                if (FloatingSubtitleService.isRunning) {
+                    try {
+                        FloatingSubtitleService.updateCue(
+                            sourceText,
+                            refinedText,
+                            isFinal = true,
+                            replacesPrevious = true
+                        )
+                    } catch (_: Throwable) {
+                    }
+                }
+                LogBus.log(
+                    TAG,
+                    "seq=$jobSeq 제자리 교체 | " + HybridTranslationPolicy.formatDiag(
+                        firstForRefine.localFirstMs,
+                        ref.engineLabel,
+                        ref.elapsedMs,
+                        "예"
+                    )
+                )
+                try {
+                    onSegment(sourceText, refinedText, true)
+                } catch (_: Throwable) {
+                }
+            }
         }
     }
 

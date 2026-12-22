@@ -170,6 +170,10 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     private val _sentenceContextEnabled = MutableStateFlow(true)
     val sentenceContextEnabled: StateFlow<Boolean> = _sentenceContextEnabled
 
+    // v0.9.9: 번역 방식 — 하이브리드(로컬 즉시 1차 → Edge/Google 2차 교체) 기본
+    private val _translationMode = MutableStateFlow(TranslationMode.HYBRID)
+    val translationMode: StateFlow<TranslationMode> = _translationMode
+
     // v0.9.0: 분리 오디오 전용 스트림 URL (/a/, a1.mp4, .m4a 등). 비디오와 페어링해 합쳐 재생한다.
     private val _detectedAudioUrl = MutableStateFlow<String?>(null)
     val detectedAudioUrl: StateFlow<String?> = _detectedAudioUrl
@@ -315,6 +319,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             _backgroundAudioEnabled.value = WebPrefs.isBackgroundAudioEnabled(app)
             _adBlockEnabled.value = WebPrefs.isAdBlockEnabled(app)
             _sentenceContextEnabled.value = SubtitleStylePrefs.isSentenceContextEnabled(app)
+            _translationMode.value = SubtitleStylePrefs.loadTranslationMode(app)
         } catch (t: Throwable) {
             LogBus.log("VM", "v0.9.3 설정 복원 실패: ${t.message ?: t.javaClass.simpleName}")
         }
@@ -373,7 +378,9 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             },
             sttModeProvider = { _senseVoice.value.mode },
             vadHintFactory = { SileroVadHint.createIfAvailable(getApplication()) },
-            sentenceContextEnabled = { _sentenceContextEnabled.value }
+            sentenceContextEnabled = { _sentenceContextEnabled.value },
+            hybridRunner = HybridTranslator.runner,
+            translationModeProvider = { _translationMode.value }
         )
         pcmEngine = engine
         if (wasActive) {
@@ -1314,6 +1321,18 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         setSentenceContextEnabled(!_sentenceContextEnabled.value)
     }
 
+    // ============ v0.9.9: 번역 방식(하이브리드/온라인/로컬) ============
+    fun setTranslationMode(mode: TranslationMode) {
+        val app = getApplication<Application>()
+        SubtitleStylePrefs.saveTranslationMode(app, mode)
+        _translationMode.value = mode
+        LogBus.log("VM", "번역 방식 ${mode.label} (${mode.name})")
+    }
+
+    fun cycleTranslationMode() {
+        setTranslationMode(_translationMode.value.next())
+    }
+
     /** v0.9.6: 재생 시크 시 대기 중인 문맥/버퍼를 비워 이전 위치 문장과 잘못 합치지 않게 한다. */
     fun onPlaybackSeek() {
         try {
@@ -1546,6 +1565,8 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             sttModeProvider = { _senseVoice.value.mode },
             vadHintFactory = { SileroVadHint.createIfAvailable(getApplication()) },
             sentenceContextEnabled = { _sentenceContextEnabled.value },
+            hybridRunner = HybridTranslator.runner,
+            translationModeProvider = { _translationMode.value },
             onSegment = { original, translated, merged -> recordPipelineTranscript(original, translated, merged) }
         ) { original, translated, isFinal ->
             _subtitle.value = SubtitleCue(original, translated, isFinal)

@@ -185,6 +185,8 @@ object SubtitleStylePrefs {
     private const val KEY_DISPLAY_MODE = "display_mode"
     // v0.9.6: 문맥 이어 번역 ON/OFF (기본 ON)
     private const val KEY_SENTENCE_CONTEXT = "sentence_context_enabled"
+    // v0.9.9: 번역 방식(하이브리드/온라인/로컬) — 기본 하이브리드
+    private const val KEY_TRANSLATION_MODE = "translation_mode"
 
     // v0.9.8: 플로팅 자막창 버튼 등 다른 화면에서 바뀐 스타일을 ViewModel 에 즉시 알린다.
     private val listeners = CopyOnWriteArraySet<(SubtitleStyleConfig) -> Unit>()
@@ -254,6 +256,19 @@ object SubtitleStylePrefs {
     fun setSentenceContextEnabled(context: Context, enabled: Boolean) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .putBoolean(KEY_SENTENCE_CONTEXT, enabled)
+            .apply()
+    }
+
+    /** v0.9.9: 번역 방식 — 저장값이 없으면 하이브리드(기본). */
+    fun loadTranslationMode(context: Context): TranslationMode =
+        TranslationMode.fromName(
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getString(KEY_TRANSLATION_MODE, TranslationMode.HYBRID.name)
+        )
+
+    fun saveTranslationMode(context: Context, mode: TranslationMode) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putString(KEY_TRANSLATION_MODE, mode.name)
             .apply()
     }
 }

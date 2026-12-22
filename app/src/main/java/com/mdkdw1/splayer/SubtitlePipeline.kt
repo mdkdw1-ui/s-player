@@ -237,15 +237,12 @@ object SubtitlePipeline {
                 rawTexts.forEachIndexed { i, triple ->
                     launch(Dispatchers.IO) {
                         semaphore.withPermit {
-                            val tr = if (useTexTra) {
-                                try {
-                                    Translator.translate(triple.third, targetLang, actualSource)
-                                } catch (ex: Exception) {
-                                    LogBus.log(TAG, "번역 [$i] 예외: ${ex.message}")
-                                    ""
-                                }
-                            } else {
-                                Translator.googleTranslate(triple.third, targetLang, actualSource)
+                            // v0.9.9: Translator 안에서 캐시 → TexTra(설정+정상) → Edge(정상) → Google 순서로 처리한다.
+                            val tr = try {
+                                Translator.translate(triple.third, targetLang, actualSource)
+                            } catch (ex: Exception) {
+                                LogBus.log(TAG, "번역 [$i] 예외: ${ex.message}")
+                                ""
                             }
                             results[i] = tr
                             if (tr.isNotBlank()) successCount.incrementAndGet()

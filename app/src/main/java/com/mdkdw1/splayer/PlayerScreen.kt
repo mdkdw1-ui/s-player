@@ -51,6 +51,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
+import kotlinx.coroutines.delay
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -107,6 +108,8 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
     val streamRequestContext by vm.streamRequestContext.collectAsState()
     val adBlockEnabled by vm.adBlockEnabled.collectAsState()
     val sentenceContextEnabled by vm.sentenceContextEnabled.collectAsState()
+    // v0.9.9: 번역 방식(하이브리드/온라인/로컬)
+    val translationMode by vm.translationMode.collectAsState()
 
     // v0.8.9: 무음/로컬 모드에서 실시간 자막 파이프라인이 작동 중임을 보여주는 상태 배지 문구
     val liveStatusText = if (pcmLiveEnabled || liveCaption.active) {
@@ -1027,6 +1030,13 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                 onCycleDisplayMode = { vm.cycleSubtitleDisplayMode() },
                 onToggleSentenceContext = { vm.toggleSentenceContext() },
                 onReset = { vm.resetSubtitleStyle() },
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)
+            )
+            // v0.9.9: 번역 방식 선택 칩(하이브리드/온라인/로컬) + ML Kit 모델 상태 한 줄
+            TranslationModeCard(
+                mode = translationMode,
+                sourceLangCode = sourceLang.code,
+                onSelect = { vm.setTranslationMode(it) },
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)
             )
             RecentWatchCard(
@@ -2096,6 +2106,85 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                     TextButton(onClick = { vm.clearTranscript() }) { Text("대본 지우기") }
                 }
             }
+        )
+    }
+}
+
+// ============================================================================
+// v0.9.9 번역 방식 설정 카드 — 하이브리드(기본) / 온라인 / 로컬 + ML Kit 모델 상태
+// ============================================================================
+
+@Composable
+private fun TranslationModeCard(
+    mode: TranslationMode,
+    sourceLangCode: String,
+    onSelect: (TranslationMode) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    var modelStatus by remember(sourceLangCode) { mutableStateOf("ML Kit 상태 확인 중…") }
+    LaunchedEffect(sourceLangCode) {
+        while (true) {
+            modelStatus = try {
+                LocalMlKitTranslator.statusLine(sourceLangCode, "ko")
+            } catch (_: Throwable) {
+                "ML Kit 상태 확인 불가"
+            }
+            delay(1500L)
+        }
+    }
+    SPlayerPanel(
+        modifier = modifier,
+        contentPadding = PaddingValues(12.dp),
+        elevation = 8.dp
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                "🌐 번역 방식",
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold,
+                color = SPalette.TextPrimary,
+                modifier = Modifier.weight(1f)
+            )
+            Text(
+                when (mode) {
+                    TranslationMode.HYBRID -> "로컬 즉시 → Edge/Google"
+                    TranslationMode.ONLINE -> "Edge → Google"
+                    TranslationMode.LOCAL -> "ML Kit 로컬"
+                },
+                fontSize = 9.sp,
+                color = SPalette.TextTertiary
+            )
+        }
+        Spacer(Modifier.height(6.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            TranslationMode.entries.forEach { m ->
+                val label = when (m) {
+                    TranslationMode.HYBRID -> "⚡ 하이브리드"
+                    TranslationMode.ONLINE -> "☁ 온라인"
+                    TranslationMode.LOCAL -> "📱 로컬"
+                }
+                GlassSelectChip(
+                    selected = mode == m,
+                    onClick = { onSelect(m) },
+                    label = label,
+                    fontSize = 11,
+                    height = 30.dp
+                )
+            }
+        }
+        Spacer(Modifier.height(6.dp))
+        Text(
+            modelStatus,
+            fontSize = 10.sp,
+            color = SPalette.TextSecondary,
+            maxLines = 1
         )
     }
 }

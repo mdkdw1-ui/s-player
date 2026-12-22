@@ -18,8 +18,8 @@ android {
         applicationId = "com.mdkdw1.splayer"
         minSdk = 24
         targetSdk = 34
-        versionCode = 26
-        versionName = "0.9.8"
+        versionCode = 27
+        versionName = "0.9.9"
 
         // Groq API 키 (GitHub Secret 에서 주입)
         buildConfigField(
@@ -141,6 +141,9 @@ dependencies {
     implementation("com.github.k2-fsa.sherpa-onnx:sherpa-onnx:v2.0.4")
     // v0.9.5: SenseVoice tar.bz2(BZip2+Tar) 스트리밍 압축 해제
     implementation("org.apache.commons:commons-compress:1.27.1")
+
+    // v0.9.9: ML Kit 온디바이스 번역 — 하이브리드 로컬 1차 표시용 (test02 와 동일 버전)
+    implementation("com.google.mlkit:translate:17.0.3")
 
     // NewPipe Extractor
     implementation("com.github.TeamNewPipe:NewPipeExtractor:v0.26.5")

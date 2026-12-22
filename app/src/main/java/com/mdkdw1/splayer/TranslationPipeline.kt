@@ -23,6 +23,10 @@ class TranslationPipeline(
     private val vadHintFactory: (() -> SpeechHint?)? = null,
     /** v0.9.6: 문맥 이어 번역 ON/OFF 공급자. */
     private val sentenceContextEnabled: () -> Boolean = { true },
+    /** v0.9.9: 하이브리드 2단계 번역 러너(로컬 1차 → Edge/Google 2차 교체). */
+    private val hybridRunner: HybridTranslationRunner? = null,
+    /** v0.9.9: 번역 방식(하이브리드/온라인/로컬). */
+    private val translationModeProvider: () -> TranslationMode = { TranslationMode.HYBRID },
     private val onSegment: (original: String, translated: String, mergedFromPrevious: Boolean) -> Unit = { _, _, _ -> },
     private val onResult: (original: String, translated: String, isFinal: Boolean) -> Unit
 ) {
@@ -35,7 +39,9 @@ class TranslationPipeline(
         sttModeProvider = sttModeProvider,
         vadHintFactory = vadHintFactory,
         onSegment = onSegment,
-        sentenceContextEnabled = sentenceContextEnabled
+        sentenceContextEnabled = sentenceContextEnabled,
+        hybridRunner = hybridRunner,
+        translationModeProvider = translationModeProvider
     )
 
     init {
