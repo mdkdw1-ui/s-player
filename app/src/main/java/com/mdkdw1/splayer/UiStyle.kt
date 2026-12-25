@@ -228,4 +228,68 @@ object UiStyle {
         val s = style.normalized()
         return "Aa ${s.fontScaleLabel()} · 배경 ${s.backgroundLabel()} · ${s.positionLabel()} · ${s.maxLinesLabel()} · ${s.dualLabel()}"
     }
+
+    // ===== v0.9.11: 시네마틱 다크 자막·크롬·오류 카드 토큰 =====
+
+    /** 자막 글래스 패널 상/하단 — 딥 미드나이트 → 거의 검은 네이비(영상 위 글자 대비 강화). */
+    const val SUBTITLE_PANEL_TOP = 0xFF0C1830.toInt()
+    const val SUBTITLE_PANEL_BOTTOM = 0xFF03060E.toInt()
+
+    /** 상단 크롬(로컬 앱바·웹 헤더) 그라디언트 — 불투명도 0xF2(약 95%). */
+    const val CHROME_TOP = 0xF20D1730.toInt()
+    const val CHROME_BOTTOM = 0xF2060A16.toInt()
+
+    /** 재생 오류 카드 표면·강조색. */
+    const val ERROR_SURFACE_TOP = 0xFF2A1520.toInt()
+    const val ERROR_SURFACE_BOTTOM = 0xFF120A12.toInt()
+    const val ERROR_ACCENT = 0xFFFB7185.toInt()
+    const val ERROR_TEXT = 0xFFFECACA.toInt()
+
+    /** v0.9.11: 터치 영역 목표 — 슬림 상단 바에서도 지키는 최소 dp. */
+    const val COMPACT_TOUCH_DP = 34
+
+    /** v0.9.11: 일반 설정 컨트롤의 권장 최소 터치 영역 dp. */
+    const val COMFORT_TOUCH_DP = 44
+
+    /**
+     * v0.9.11: 요청한 시각 크기를 유지하가 너무 작으면 최소 터치 영역까지 올린다.
+     * NaN·0 이하는 minDp 로 계산해 레이아웃이 무너지지 않는다.
+     */
+    fun effectiveTouchDp(requestedDp: Float, minDp: Int = COMPACT_TOUCH_DP): Float {
+        val min = minDp.coerceAtLeast(0).toFloat()
+        return if (requestedDp.isNaN() || requestedDp < min) min else requestedDp
+    }
+
+    /** v0.9.11: 자막 패널 시네마틱 세로 그라디언트(alpha 0~255). */
+    fun cinemaSubtitleGradient(alpha: Int): List<Int> =
+        listOf(alpha(SUBTITLE_PANEL_TOP, alpha), alpha(SUBTITLE_PANEL_BOTTOM, alpha))
+
+    /** v0.9.11: 자막 패널 테두리 스톱(위 밝은 흰색 → 아래 옅은 스카이). */
+    fun subtitlePanelBorderStops(): List<Int> = listOf(
+        alpha(0xFFFFFFFF.toInt(), 0x66),
+        alpha(ACCENT_INDIGO_LIGHT, 0x33),
+        alpha(ACCENT_SKY, 0x1A)
+    )
+
+    /** v0.9.11: 상단 크롬 그라디언트. */
+    fun chromeGradient(): List<Int> = listOf(CHROME_TOP, CHROME_BOTTOM)
+
+    /** v0.9.11: 재생 오류 카드 그라디언트. */
+    fun errorCardGradient(): List<Int> = listOf(ERROR_SURFACE_TOP, ERROR_SURFACE_BOTTOM)
+
+    /**
+     * v0.9.11: 자막 위치별 그라디언트 스크림 높이 비율(화면 대비).
+     * 하단 자막은 가장 넓게(0.52) 깔아 밝은 영상에서도 글자 뒤가 어둡도록 한다.
+     */
+    fun subtitleScrimHeightFraction(position: SubtitlePosition): Float = when (position) {
+        SubtitlePosition.TOP -> 0.34f
+        SubtitlePosition.MIDDLE -> 0.42f
+        SubtitlePosition.BOTTOM -> 0.52f
+    }
+
+    /** v0.9.11: 자막 글래스 패널 알파(0~255) — final 이면 진하게, partial 이면 78% 수준. */
+    fun subtitlePanelAlpha(backgroundAlpha: Int, isFinal: Boolean): Int {
+        val base = backgroundAlpha.coerceIn(0, 255)
+        return if (isFinal) base else (base * 0.78f).roundToInt().coerceIn(0, 255)
+    }
 }

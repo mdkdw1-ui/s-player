@@ -15,17 +15,25 @@ import android.view.ViewGroup
 import android.view.WindowManager
 import android.webkit.CookieManager
 import android.widget.FrameLayout
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -94,6 +102,8 @@ fun ExoPlayerBox(
     onSavePosition: ((Long, Long) -> Unit)? = null,
     /** v0.9.6: 재생 위치가 크게 점프(사용자 시크)했을 때 알림 — 대기 중인 문맥 초기화용. */
     onSeek: ((Long) -> Unit)? = null,
+    /** v0.9.11: 재생 오류 카드의 [🐞 로그] 버튼 — 앱 로그 패널을 연다. */
+    onOpenLog: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -148,9 +158,6 @@ fun ExoPlayerBox(
 
     // v0.9.1: Player.Listener 콜백·오류 폴백에서 최신 파라미터를 읽기 위한 상태
     val safeUrlState = rememberUpdatedState(safeUrl)
-    val subtitleFileState = rememberUpdatedState(adjustedSrtFile)
-    val subtitleEnabledState = rememberUpdatedState(subtitleEnabled)
-    val externalSubtitleState = rememberUpdatedState(useExternalSubtitle)
     // v0.9.1: 합체(MergingMediaSource) 재생 중인지 / 이미 단일 스트림 폴백을 시도했는지
     val mergedInUse = remember { mutableStateOf(false) }
     val fallbackAttempted = remember { mutableStateOf(false) }
@@ -159,6 +166,16 @@ fun ExoPlayerBox(
     var audioTrackMissing by remember { mutableStateOf(false) }
     var hasSelectedAudioTrack by remember { mutableStateOf<Boolean?>(null) }
     var audioMissingLogged by remember { mutableStateOf(false) }
+
+    // v0.9.11: 재생 오류 진단 카드 · 원탭 재시도 · 일시 오류 자동 재시도 1회.
+    var playbackFailure by remember { mutableStateOf<PlaybackDiagnosis?>(null) }
+    var playbackErrorCode by remember { mutableStateOf<String?>(null) }
+    var playbackErrorHttp by remember { mutableStateOf<Int?>(null) }
+    var autoRetryUsed by remember { mutableStateOf(0) }
+    var retrying by remember { mutableStateOf(false) }
+    var reloadNonce by remember { mutableStateOf(0) }
+    var pendingRetryDelayMs by remember { mutableStateOf(0L) }
+    var skipMergeOnce by remember { mutableStateOf(false) }
 
     // v0.8.9: 재생 중일 때만 PCM 을 수집한다. 일시정지·자막 OFF·화면 이탈 시 수집/STT 를 멈춘다.
     var isPlaying by remember { mutableStateOf(false) }
@@ -199,22 +216,38 @@ fun ExoPlayerBox(
                 }
             }
 
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                try {
+                    // v0.9.11: 재생이 실제로 시작되면(READY) 오류 카드·재시도 상태를 초기화한다.
+                    if (playbackState == Player.STATE_READY) {
+                        if (playbackFailure != null) LogBus.log("ExoPlayer", "재생 복구됨 — 오류 카드 닫음")
+                        playbackFailure = null
+                        retrying = false
+                        autoRetryUsed = 0
+                    }
+                } catch (t: Throwable) {
+                    LogBus.log("ExoPlayer", "onPlaybackStateChanged 처리 예외: ${t.message ?: t.javaClass.simpleName}")
+                }
+            }
+
             override fun onPlayerError(error: PlaybackException) {
                 // v0.9.1: MergingMediaSource 로 합체 재생 중 오류가 나면 크래시 대신 단일 스트림으로 1회 폴백한다.
                 // v0.9.5: HTTP 오류면 실제 상태 코드(403/404/410 등)와 문제 URL 을 함께 로그로 남긴다.
+                // v0.9.11: PlaybackDiagnostics 로 분류해 플레이어 위 오류 카드(원인·안내·다시 시도)를 띄우고,
+                //          네트워크·타임아웃·429·5xx 같은 일시 오류는 1.4초 뒤 자동으로 1회 재시도한다.
                 try {
                     val invalid = findInvalidResponseCode(error)
+                    val diagnosis = PlaybackDiagnostics.diagnose(
+                        errorCodeName = error.errorCodeName,
+                        httpCode = invalid?.responseCode,
+                        message = error.message
+                    )
+                    LogBus.log("ExoPlayer", "재생 오류 — " + PlaybackDiagnostics.logLine(diagnosis, error.errorCodeName, invalid?.responseCode, error.message))
                     if (invalid != null) {
-                        LogBus.log(
-                            "ExoPlayer",
-                            "재생 오류(${error.errorCodeName}): HTTP ${invalid.responseCode} @ ${invalid.dataSpec.uri} — ${(error.message ?: "").take(160)}"
-                        )
-                    } else {
-                        LogBus.log(
-                            "ExoPlayer",
-                            "재생 오류(${error.errorCodeName}): ${(error.message ?: "").take(180)}"
-                        )
+                        LogBus.log("ExoPlayer", "재생 오류 URL: ${invalid.dataSpec.uri}")
                     }
+                    playbackErrorCode = error.errorCodeName
+                    playbackErrorHttp = invalid?.responseCode
                     if (mergedInUse.value && !fallbackAttempted.value) {
                         fallbackAttempted.value = true
                         mergedInUse.value = false
@@ -224,17 +257,25 @@ fun ExoPlayerBox(
                                 "ExoPlayer",
                                 "합체 재생 실패 → 단일 스트림 폴백: ${MediaUrlUtils.displayName(u)}"
                             )
-                            val item = buildPlayerMediaItem(
-                                u,
-                                subtitleFileState.value,
-                                subtitleEnabledState.value,
-                                externalSubtitleState.value
-                            )
-                            val f = currentSourceFactory.value ?: DefaultMediaSourceFactory(context)
-                            player.setMediaSource(f.createMediaSource(item))
-                            player.prepare()
-                            player.play()
+                            retrying = true
+                            playbackFailure = null
+                            pendingRetryDelayMs = 0L
+                            skipMergeOnce = true
+                            reloadNonce++
+                        } else {
+                            playbackFailure = diagnosis
+                            retrying = false
                         }
+                    } else if (PlaybackDiagnostics.shouldAutoRetry(diagnosis, autoRetryUsed)) {
+                        autoRetryUsed++
+                        retrying = true
+                        playbackFailure = null
+                        pendingRetryDelayMs = PlaybackDiagnostics.AUTO_RETRY_DELAY_MS
+                        reloadNonce++
+                        LogBus.log("ExoPlayer", "일시 오류 자동 재시도 예약 (${autoRetryUsed}/${PlaybackDiagnostics.MAX_AUTO_RETRIES}) — ${diagnosis.badge}")
+                    } else {
+                        playbackFailure = diagnosis
+                        retrying = false
                     }
                 } catch (t: Throwable) {
                     LogBus.log("ExoPlayer", "재생 오류 폴백 처리 실패: ${t.message ?: t.javaClass.simpleName}")
@@ -320,13 +361,25 @@ fun ExoPlayerBox(
     // 미디어 로드
     val loadedUrl = remember { mutableStateOf<String?>(null) }
     val loadKey = safeUrl + "\u0000" + (effectiveAudioUrl ?: "") + "\u0000" + restartToken
-    LaunchedEffect(safeUrl, effectiveAudioUrl, adjustedSrtFile, subtitleEnabled, useExternalSubtitle, restartToken) {
+    LaunchedEffect(safeUrl, effectiveAudioUrl, adjustedSrtFile, subtitleEnabled, useExternalSubtitle, restartToken, reloadNonce) {
+        // v0.9.11: 자동 재시도는 짧게 기다렸다가 다시 연결한다.
+        val retryDelay = pendingRetryDelayMs
+        if (retryDelay > 0L) {
+            pendingRetryDelayMs = 0L
+            LogBus.log("ExoPlayer", "재시도 대기 ${retryDelay}ms 후 재연결")
+            kotlinx.coroutines.delay(retryDelay)
+        }
+        // 재시도가 합체 폴백이면 이번 한 번은 단일 스트림으로 바로 연다(무한 폴백 방지).
+        val skipMergingThisLoad = skipMergeOnce
+        skipMergeOnce = false
         // 새 미디어 로드: 오디오 트랙 진단 상태 초기화
         hasSelectedAudioTrack = null
         audioTrackMissing = false
         audioMissingLogged = false
-        fallbackAttempted.value = false
-        mergedInUse.value = false
+        if (!skipMergingThisLoad) {
+            fallbackAttempted.value = false
+            mergedInUse.value = false
+        }
 
         // v0.9.1: 빈 URL·공백·지원하지 않는 스킴은 로드하지 않고 로그만 남긴다(크래시 방지).
         if (!urlValid) {
@@ -339,6 +392,12 @@ fun ExoPlayerBox(
             val videoItem = buildPlayerMediaItem(safeUrl, adjustedSrtFile, subtitleEnabled, useExternalSubtitle)
             // 같은 영상에서 자막/오프셋만 바뀔 때는 재생 위치를 유지한다.
             val sameUrl = loadedUrl.value == loadKey
+            if (!sameUrl) {
+                // v0.9.11: 다른 스트림으로 넘어가면 이전 오류 카드를 닫는다.
+                playbackFailure = null
+                retrying = false
+                autoRetryUsed = 0
+            }
             val keepPosition = try {
                 if (sameUrl) player.currentPosition else 0L
             } catch (_: Throwable) {
@@ -383,7 +442,7 @@ fun ExoPlayerBox(
             }
 
             var merged = false
-            if (effectiveAudioUrl != null && MediaUrlUtils.isValidPlaybackUrl(effectiveAudioUrl)) {
+            if (!skipMergingThisLoad && effectiveAudioUrl != null && MediaUrlUtils.isValidPlaybackUrl(effectiveAudioUrl)) {
                 // v0.9.0: 비디오 전용 + 오디오 전용 분리 스트림을 MergingMediaSource 로 합쳐 싱크 재생.
                 // v0.9.1: 생성·설정·로드 실패 시 크래시하지 않고 단일 스트림으로 폴백한다.
                 try {
@@ -638,10 +697,10 @@ fun ExoPlayerBox(
             )
         }
 
-        // 반투명 다크 캡슐 HUD 배지 (오디오 없음 경고 / 무음 자막 모드 / 실시간 자막 상태 / 현재 배속)
+        // 반투명 다크 캡슐 HUD 배지 (오디오 없음 경고 / 무음 자막 모드 / 실시간 자막 상태 / 현재 배속 / 재연결 중)
         val showLiveStatus = liveStatusText != null &&
             !(audioTrackMissing && liveStatusText.startsWith("🎧"))
-        if (mutedHud != null || speedHud != null || showLiveStatus || audioTrackMissing) {
+        if (mutedHud != null || speedHud != null || showLiveStatus || audioTrackMissing || retrying) {
             Row(
                 modifier = Modifier
                     .align(Alignment.TopStart)
@@ -685,10 +744,128 @@ fun ExoPlayerBox(
                         fontSize = 11
                     )
                 }
+                if (retrying) {
+                    GlassBadge(
+                        text = PlaybackDiagnostics.retryingLabel(autoRetryUsed),
+                        tint = Color(0xFFFDE68A),
+                        dotColor = SPalette.Amber,
+                        dotAlpha = liveDotAlphaOrStatic(),
+                        background = Color(0x990B1126),
+                        fontSize = 11
+                    )
+                }
+            }
+        }
+
+        // v0.9.11: 재생 오류 진단 카드 — 원인·해결 안내·원탭 다시 시도·로그 열기.
+        val failure = playbackFailure
+        if (failure != null && urlValid) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color(0x99040A16)),
+                contentAlignment = Alignment.Center
+            ) {
+                SPlayerGlassCard(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                    shape = RoundedCornerShape(20.dp),
+                    gradient = UiStyle.errorCardGradient().map { Color(it) },
+                    borderColors = listOf(Color(0x88FB7185), Color(0x22FB7185)),
+                    elevation = 14.dp,
+                    spotColor = SPalette.LiveRed,
+                    contentPadding = PaddingValues(16.dp)
+                ) {
+                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            "⚠ 재생 오류",
+                            color = Color(UiStyle.ERROR_TEXT),
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            modifier = Modifier.weight(1f)
+                        )
+                        GlassBadge(
+                            text = failure.badge,
+                            tint = Color(UiStyle.ERROR_TEXT),
+                            background = Color(0x33FB7185),
+                            borderColor = Color(0x66FB7185),
+                            fontSize = 9,
+                            horizontalPadding = 7.dp,
+                            verticalPadding = 2.dp
+                        )
+                    }
+                    Spacer(Modifier.height(7.dp))
+                    Text(
+                        failure.title,
+                        color = SPalette.TextPrimary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Spacer(Modifier.height(3.dp))
+                    Text(
+                        failure.hint,
+                        color = SPalette.TextSecondary,
+                        fontSize = 11.sp,
+                        lineHeight = 15.sp
+                    )
+                    if (!playbackErrorCode.isNullOrBlank() || playbackErrorHttp != null) {
+                        Spacer(Modifier.height(5.dp))
+                        val codeLine = buildString {
+                            append("코드: ")
+                            append(playbackErrorCode?.takeIf { it.isNotBlank() } ?: failure.category.name)
+                            playbackErrorHttp?.let { append(" · HTTP $it") }
+                        }
+                        Text(
+                            codeLine,
+                            color = SPalette.TextTertiary,
+                            fontSize = 9.sp,
+                            maxLines = 1
+                        )
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (failure.retryable) {
+                            GradientPillButton(
+                                text = PlaybackDiagnostics.retryButtonLabel(0),
+                                onClick = {
+                                    LogBus.log("ExoPlayer", "사용자 다시 시도 (${failure.badge})")
+                                    playbackFailure = null
+                                    retrying = true
+                                    autoRetryUsed = 0
+                                    pendingRetryDelayMs = 0L
+                                    skipMergeOnce = false
+                                    reloadNonce++
+                                },
+                                height = 40.dp,
+                                fontSize = 12
+                            )
+                        }
+                        if (onOpenLog != null) {
+                            GhostPillButton(
+                                text = "🐞 로그",
+                                onClick = onOpenLog,
+                                height = 36.dp,
+                                fontSize = 11
+                            )
+                        }
+                        GhostPillButton(
+                            text = "닫기",
+                            onClick = { playbackFailure = null },
+                            height = 36.dp,
+                            fontSize = 11
+                        )
+                    }
+                }
             }
         }
     }
 }
+
+/** HUD 재연결 배지용 은은한 고정 알파(무한 애니메이션 없이도 시인성 확보). */
+private fun liveDotAlphaOrStatic(): Float = 0.85f
 
 /**
  * v0.9.5: PlaybackException 원인 체인에서 HttpDataSource.InvalidResponseCodeException 을 찾는다.

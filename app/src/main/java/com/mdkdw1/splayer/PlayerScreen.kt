@@ -563,8 +563,9 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
         // 대형 카드·배속 슬라이더·자막 패널은 기본 접힘(⚙/⋮) — 앱바 1줄 + 초슬림 1줄 컨트롤 바만 남겨
         // ExoPlayerBox 영상이 화면의 80% 이상을 차지한다.
         TopAppBar(
+            modifier = Modifier.background(Brush.verticalGradient(UiStyle.chromeGradient().map { Color(it) })),
             colors = TopAppBarDefaults.topAppBarColors(
-                containerColor = Color(0xE60B1226),
+                containerColor = Color.Transparent,
                 titleContentColor = SPalette.TextPrimary,
                 navigationIconContentColor = SPalette.TextSecondary,
                 actionIconContentColor = SPalette.TextSecondary
@@ -585,7 +586,7 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                     text = WebLayoutPolicy.webReturnLabel(),
                     onClick = { vm.setMode(PlayerMode.WEBVIEW) },
                     modifier = Modifier.padding(end = 4.dp),
-                    height = 32.dp,
+                    height = 34.dp,
                     fontSize = 12
                 )
                 // 도구 펼침(⚙/▾): 히어로·모델 폴더·Whisper 배너·배속 슬라이더·자막 컨트롤 패널
@@ -594,7 +595,7 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                     contentDescription = if (webToolsExpanded) "도구 접기" else "도구 펼치기",
                     onClick = { webToolsExpanded = !webToolsExpanded },
                     active = webToolsExpanded,
-                    size = 32.dp,
+                    size = 34.dp,
                     fontSize = 14
                 )
                 Spacer(Modifier.width(4.dp))
@@ -604,7 +605,7 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                     contentDescription = if (logPanelOpen) "로그 닫기" else "로그 보기",
                     onClick = { logPanelOpen = !logPanelOpen },
                     active = logPanelOpen,
-                    size = 32.dp,
+                    size = 34.dp,
                     fontSize = 12
                 )
                 Spacer(Modifier.width(4.dp))
@@ -614,13 +615,24 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                         label = "⋮",
                         contentDescription = "더보기",
                         onClick = { moreMenuOpen = true },
-                        size = 32.dp,
+                        size = 34.dp,
                         fontSize = 15
                     )
                     moreMenuContent()
                 }
                 Spacer(Modifier.width(6.dp))
             }
+        )
+        // v0.9.11: 상단 크롬 하단 헤어라인 (다크 시네마틱 톤 구분)
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(1.dp)
+                .background(
+                    Brush.horizontalGradient(
+                        listOf(Color(0x00A5B4FC), Color(0x66A5B4FC), Color(0x2238BDF8), Color(0x00FFFFFF))
+                    )
+                )
         )
 
         // ===== v0.8.8 로컬 모드 초슬림 1줄 컨트롤 바(38dp) =====
@@ -651,8 +663,8 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(Color(0xE60B1226))
-                    .padding(horizontal = 8.dp, vertical = 1.dp),
+                    .background(Brush.verticalGradient(UiStyle.chromeGradient().map { Color(it) }))
+                    .padding(horizontal = 8.dp, vertical = 2.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Row(modifier = Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
@@ -702,7 +714,7 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                     contentDescription = if (webToolsExpanded) "웹 도구 접기" else "웹 도구 펼치기",
                     onClick = { webToolsExpanded = !webToolsExpanded },
                     active = webToolsExpanded,
-                    size = 30.dp,
+                    size = 34.dp,
                     fontSize = 14
                 )
                 Spacer(Modifier.width(4.dp))
@@ -711,7 +723,7 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                     contentDescription = if (logPanelOpen) "로그 닫기" else "로그 보기",
                     onClick = { logPanelOpen = !logPanelOpen },
                     active = logPanelOpen,
-                    size = 30.dp,
+                    size = 34.dp,
                     fontSize = 12
                 )
                 Spacer(Modifier.width(4.dp))
@@ -720,7 +732,7 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                         label = "⋮",
                         contentDescription = "더보기",
                         onClick = { moreMenuOpen = true },
-                        size = 30.dp,
+                        size = 34.dp,
                         fontSize = 15
                     )
                     moreMenuContent()
@@ -741,7 +753,7 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                         contentDescription = "뒤로",
                         onClick = { webViewRef?.let { wv -> if (wv.canGoBack()) wv.goBack() } },
                         enabled = webCanGoBack,
-                        size = 32.dp,
+                        size = 34.dp,
                         fontSize = 12
                     )
                     SlimWebIconButton(
@@ -749,7 +761,7 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                         contentDescription = "앞으로",
                         onClick = { webViewRef?.let { wv -> if (wv.canGoForward()) wv.goForward() } },
                         enabled = webCanGoForward,
-                        size = 32.dp,
+                        size = 34.dp,
                         fontSize = 12
                     )
                     SlimAddressField(
@@ -763,7 +775,7 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                         label = "↻",
                         contentDescription = "새로고침",
                         onClick = { webViewRef?.reload() },
-                        size = 32.dp,
+                        size = 34.dp,
                         fontSize = 14
                     )
                     SlimWebIconButton(
@@ -777,7 +789,7 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                         },
                         tint = if (bookmarked) SPalette.Amber else SPalette.TextSecondary,
                         active = bookmarked,
-                        size = 32.dp,
+                        size = 34.dp,
                         fontSize = 14
                     )
                     // v0.9.5: 광고 차단 ON/OFF 원탭 토글
@@ -791,7 +803,7 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                         },
                         tint = if (adBlockEnabled) SPalette.LiveGreen else SPalette.TextTertiary,
                         active = adBlockEnabled,
-                        size = 32.dp,
+                        size = 34.dp,
                         fontSize = 12
                     )
                     SlimWebIconButton(
@@ -800,10 +812,21 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                         onClick = { if (externalLiveOn) vm.stopCapture() else beginExternalLive() },
                         tint = if (externalLiveOn) SPalette.LiveGreen else SPalette.TextSecondary,
                         active = externalLiveOn,
-                        size = 32.dp,
+                        size = 34.dp,
                         fontSize = 13
                     )
                 }
+                // v0.9.11: 상단 웹 크롬 하단 헤어라인
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(1.dp)
+                        .background(
+                            Brush.horizontalGradient(
+                                listOf(Color(0x00A5B4FC), Color(0x55A5B4FC), Color(0x2238BDF8), Color(0x00FFFFFF))
+                            )
+                        )
+                )
             }
         }
 
@@ -1609,6 +1632,7 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                                 onDuration = { vm.onDurationChanged(it) },
                                 onSavePosition = { pos, dur -> vm.saveCurrentPlaybackPosition(safeVideoUrl, pos, dur) },
                                 onSeek = { vm.onPlaybackSeek() },
+                                onOpenLog = { logPanelOpen = true },
                                 modifier = Modifier.fillMaxSize()
                             )
                         } else {
@@ -2122,6 +2146,22 @@ private fun TranslationModeCard(
     modifier: Modifier = Modifier
 ) {
     var modelStatus by remember(sourceLangCode) { mutableStateOf("ML Kit 상태 확인 중…") }
+    var edgeStatus by remember { mutableStateOf(HybridTranslationPolicy.edgeHealthLabel(false, 0L)) }
+    var edgeOpen by remember { mutableStateOf(false) }
+    var cacheStatus by remember {
+        mutableStateOf(HybridTranslationPolicy.cacheStatsLabel(0, TranslationCache.DEFAULT_MAX_ENTRIES, 0, 0))
+    }
+    var cacheSize by remember { mutableStateOf(0) }
+
+    fun refreshEngineStats() {
+        val cache = Translator.cache
+        cacheSize = cache.size()
+        val open = EdgeTranslator.isCircuitOpen()
+        edgeOpen = open
+        edgeStatus = HybridTranslationPolicy.edgeHealthLabel(open, EdgeTranslator.cooldownRemainingMs())
+        cacheStatus = HybridTranslationPolicy.cacheStatsLabel(cache.size(), cache.capacity, cache.hits(), cache.misses())
+    }
+
     LaunchedEffect(sourceLangCode) {
         while (true) {
             modelStatus = try {
@@ -2129,13 +2169,15 @@ private fun TranslationModeCard(
             } catch (_: Throwable) {
                 "ML Kit 상태 확인 불가"
             }
+            refreshEngineStats()
             delay(1500L)
         }
     }
-    SPlayerPanel(
+    SPlayerGlassCard(
         modifier = modifier,
-        contentPadding = PaddingValues(12.dp),
-        elevation = 8.dp
+        contentPadding = PaddingValues(13.dp),
+        elevation = 8.dp,
+        spotColor = SPalette.Sky
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -2143,24 +2185,29 @@ private fun TranslationModeCard(
         ) {
             Text(
                 "🌐 번역 방식",
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Bold,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.ExtraBold,
                 color = SPalette.TextPrimary,
                 modifier = Modifier.weight(1f)
             )
-            Text(
-                when (mode) {
-                    TranslationMode.HYBRID -> "로컬 즉시 → Edge/Google"
-                    TranslationMode.ONLINE -> "Edge → Google"
-                    TranslationMode.LOCAL -> "ML Kit 로컬"
+            GlassBadge(
+                text = when (mode) {
+                    TranslationMode.HYBRID -> "⚡ 로컬 즉시 → Edge/Google"
+                    TranslationMode.ONLINE -> "☁ Edge → Google"
+                    TranslationMode.LOCAL -> "📱 ML Kit 로컬"
                 },
-                fontSize = 9.sp,
-                color = SPalette.TextTertiary
+                tint = SPalette.Sky,
+                background = Color(0x3338BDF8),
+                borderColor = Color(0x5538BDF8),
+                fontSize = 9,
+                horizontalPadding = 7.dp,
+                verticalPadding = 2.dp
             )
         }
         Spacer(Modifier.height(6.dp))
+        GradientDivider(modifier = Modifier.padding(bottom = 6.dp))
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -2175,15 +2222,61 @@ private fun TranslationModeCard(
                     onClick = { onSelect(m) },
                     label = label,
                     fontSize = 11,
-                    height = 30.dp
+                    height = 34.dp
+                )
+            }
+            if (cacheSize > 0) {
+                GhostPillButton(
+                    text = "🧹 캐시 비우기",
+                    onClick = {
+                        Translator.clearCache()
+                        LogBus.log("VM", "번역 캐시 비움 (${cacheSize}개)")
+                        refreshEngineStats()
+                    },
+                    height = 34.dp,
+                    fontSize = 10
                 )
             }
         }
         Spacer(Modifier.height(6.dp))
         Text(
+            when (mode) {
+                TranslationMode.HYBRID -> "1차: 기기 내 ML Kit 즉시 표시 → 2차: Edge(실패 시 Google)로 제자리 교체"
+                TranslationMode.ONLINE -> "Edge 무료 번역 → 실패 시 Google, 그래도 실패하면 로컬 ML Kit 폴백"
+                TranslationMode.LOCAL -> "기기 내 ML Kit 번역만 사용(미설치·실패 시에만 온라인 폴백)"
+            },
+            color = SPalette.TextTertiary,
+            fontSize = 9.sp,
+            lineHeight = 12.sp
+        )
+        Spacer(Modifier.height(5.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(
+                modifier = Modifier
+                    .size(6.dp)
+                    .clip(RoundedCornerShape(50))
+                    .background(if (edgeOpen) SPalette.Amber else SPalette.LiveGreen)
+            )
+            Spacer(Modifier.width(5.dp))
+            Text(
+                edgeStatus,
+                color = if (edgeOpen) Color(0xFFFDE68A) else SPalette.TextSecondary,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1
+            )
+        }
+        Spacer(Modifier.height(2.dp))
+        Text(
             modelStatus,
             fontSize = 10.sp,
             color = SPalette.TextSecondary,
+            maxLines = 1
+        )
+        Text(
+            cacheStatus,
+            fontSize = 10.sp,
+            color = SPalette.TextTertiary,
             maxLines = 1
         )
     }
@@ -2653,9 +2746,11 @@ private fun SlimWebIconButton(
     fontSize: Int = 13
 ) {
     val shape = RoundedCornerShape(50)
+    // v0.9.11: 슬림 바에서도 터치 영역 최소 34dp 보장
+    val touchSize = UiStyle.effectiveTouchDp(size.value, UiStyle.COMPACT_TOUCH_DP).dp
     Box(
         modifier = modifier
-            .size(size)
+            .size(touchSize)
             .clip(shape)
             .background(
                 when {
@@ -2694,7 +2789,7 @@ private fun SlimAddressField(
     val shape = RoundedCornerShape(50)
     Row(
         modifier = modifier
-            .height(34.dp)
+            .height(36.dp)
             .clip(shape)
             .background(Color(0xB3101A36))
             .border(1.dp, Color(0x553B4A78), shape)
@@ -2780,12 +2875,12 @@ private fun CapsuleTextButton(
     val shape = RoundedCornerShape(50)
     Box(
         modifier = Modifier
-            .height(26.dp)
+            .height(UiStyle.effectiveTouchDp(26f, 30).dp)
             .clip(shape)
             .background(Color(0x33FFFFFF))
             .border(1.dp, Color(0x40A5B4FC), shape)
             .clickable(onClick = onClick)
-            .padding(horizontal = 9.dp),
+            .padding(horizontal = 10.dp),
         contentAlignment = Alignment.Center
     ) {
         Text(text, color = tint, fontSize = 10.sp, fontWeight = FontWeight.Bold, maxLines = 1)

@@ -72,7 +72,9 @@ data class SenseVoiceStatus(
     val installedBytes: Long = 0L,
     val partialBytes: Long = 0L,
     val error: String? = null,
-    val verifyMessage: String? = null
+    val verifyMessage: String? = null,
+    /** v0.9.11: WorkManager 가 같은 다운로드를 자동 재시도한 횟수(0 = 첫 시도). */
+    val attempt: Int = 0
 )
 
 class PlayerViewModel(app: Application) : AndroidViewModel(app) {
@@ -570,7 +572,8 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                 stage = if (st.partialBytes > 0L) "이어받기 준비 중..." else "다운로드 준비 중...",
                 partialBytes = st.partialBytes,
                 error = null,
-                verifyMessage = null
+                verifyMessage = null,
+                attempt = 0
             )
         }
         SenseVoiceDownloadWork.enqueue(app)
@@ -583,7 +586,8 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         _senseVoice.update {
             it.copy(
                 downloading = false,
-                stage = if (it.partialBytes > 0L) "다운로드 취소됨 · 다시 누르면 이어받기" else ""
+                stage = if (it.partialBytes > 0L) "다운로드 취소됨 · 다시 누르면 이어받기" else "",
+                attempt = 0
             )
         }
         refreshSenseVoiceStatus()
@@ -641,7 +645,8 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                         installedBytes = st.totalInstalledBytes,
                         partialBytes = st.partialBytes,
                         error = null,
-                        verifyMessage = null
+                        verifyMessage = null,
+                        attempt = snap.runAttemptCount
                     )
                 }
             }
@@ -657,7 +662,8 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                         partialBytes = st.partialBytes,
                         progress = if (st.installed) 1f else cur.progress,
                         stage = if (st.installed) "설치 완료" else cur.stage,
-                        error = null
+                        error = null,
+                        attempt = 0
                     )
                 }
                 if ((prevPhase == SenseVoiceDownloadPolicy.Phase.ENQUEUED || prevPhase == SenseVoiceDownloadPolicy.Phase.RUNNING) && st.installed) {
@@ -673,7 +679,8 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                             verifying = false,
                             stage = if (st.partialBytes > 0L) "다운로드 취소됨 · 다시 누르면 이어받기" else "",
                             partialBytes = st.partialBytes,
-                            error = null
+                            error = null,
+                            attempt = 0
                         )
                     }
                 } else {
@@ -688,7 +695,8 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                             installedBytes = st.totalInstalledBytes,
                             partialBytes = st.partialBytes,
                             stage = "",
-                            error = err
+                            error = err,
+                            attempt = snap.runAttemptCount
                         )
                     }
                     if (prevPhase == SenseVoiceDownloadPolicy.Phase.ENQUEUED || prevPhase == SenseVoiceDownloadPolicy.Phase.RUNNING) {
@@ -703,7 +711,8 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                         verifying = false,
                         stage = if (st.partialBytes > 0L) "다운로드 취소됨 · 다시 누르면 이어받기" else "",
                         partialBytes = st.partialBytes,
-                        error = null
+                        error = null,
+                        attempt = 0
                     )
                 }
             }
@@ -762,7 +771,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             } catch (e: Throwable) {
                 LogBus.log("VM", "SenseVoice 삭제 예외: ${e.message}")
             } finally {
-                _senseVoice.update { it.copy(downloading = false, verifying = false, progress = 0f, stage = "", verifyMessage = null, error = null) }
+                _senseVoice.update { it.copy(downloading = false, verifying = false, progress = 0f, stage = "", verifyMessage = null, error = null, attempt = 0) }
                 refreshSenseVoiceStatus()
                 refreshEnginesForSenseVoice()
             }

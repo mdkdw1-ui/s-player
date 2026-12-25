@@ -1,5 +1,7 @@
 package com.mdkdw1.splayer
 
+import kotlin.math.roundToInt
+
 /**
  * v0.9.9: 하이브리드 번역 정책 — 순수 Kotlin(JVM 단위 테스트 대상).
  *
@@ -117,5 +119,32 @@ object HybridTranslationPolicy {
         val engine = secondEngine.ifBlank { "-" }
         val second = if (secondMs >= 0) "${secondMs}ms" else "-"
         return "로컬1차 $first | 2차($engine) $second | 교체=$replace"
+    }
+
+    // ===== v0.9.11: 번역 회복탄력성 · 상태 표시 =====
+
+    /** v0.9.11: 온라인 번역이 모두 실패했을 때 로컬(ML Kit) 1차 결과로 폴백할지. */
+    fun shouldFallbackToLocal(
+        mode: TranslationMode,
+        onlineText: String?,
+        localEligible: Boolean,
+        localReady: Boolean
+    ): Boolean = mode != TranslationMode.LOCAL && onlineText.isNullOrBlank() && localEligible && localReady
+
+    /** v0.9.11: 온라인 실패 → 로컬 폴백으로 나온 결과의 엔진 라벨. */
+    const val LOCAL_FALLBACK_LABEL = "로컬(폴백)"
+
+    /** v0.9.11: Edge 서킷 상태 한 줄 — 정상이면 "Edge 정상", 쿨다운 중이면 남은 초와 Google 직행 안내. */
+    fun edgeHealthLabel(edgeOpen: Boolean, remainingCooldownMs: Long): String {
+        if (!edgeOpen) return "Edge 정상"
+        val sec = (remainingCooldownMs.coerceAtLeast(0L) + 999L) / 1000L
+        return if (sec > 0L) "Edge 쿨다운 ${sec}초 · Google 직행" else "Edge 쿨다운 해제 중 · Google 직행"
+    }
+
+    /** v0.9.11: 번역 캐시 상태 한 줄 — "캐시 12/256 · 적중 8/20 (40%)". */
+    fun cacheStatsLabel(size: Int, maxEntries: Int, hits: Int, misses: Int): String {
+        val total = hits.coerceAtLeast(0) + misses.coerceAtLeast(0)
+        val rate = if (total <= 0) 0 else (hits.coerceAtLeast(0) * 100.0 / total).roundToInt()
+        return "캐시 ${size.coerceAtLeast(0)}/${maxEntries.coerceAtLeast(1)} · 적중 ${hits.coerceAtLeast(0)}/$total (${rate}%)"
     }
 }

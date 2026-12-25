@@ -177,6 +177,37 @@ class HybridTranslationRunner(
             cache.put(cacheKey, onlineText)
             return HybridFirstStage(onlineText, false, localMs, onlineMs, onlineEngine, false, false, localAttempted)
         }
+        // v0.9.11: 온라인 번역이 모두 실패하면(ONLINE 모드 등) 로컬 ML Kit 로 폴백해 원문 노출을 줄인다.
+        if (HybridTranslationPolicy.shouldFallbackToLocal(mode, onlineText, localEligible, localReadyNow)) {
+            val fallbackStarted = clock()
+            val localFallback = try {
+                localTranslate(trimmed, tgt, source)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                null
+            }
+            val cleaned = localFallback?.trim()
+            if (!cleaned.isNullOrEmpty()) {
+                try {
+                    onFirstPass(cleaned)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                }
+                val fallbackMs = (clock() - fallbackStarted).coerceAtLeast(0L)
+                return HybridFirstStage(
+                    text = cleaned,
+                    fromLocal = true,
+                    localFirstMs = fallbackMs,
+                    onlineMs = onlineMs,
+                    engineLabel = HybridTranslationPolicy.LOCAL_FALLBACK_LABEL,
+                    cached = false,
+                    needsSecondPass = false,
+                    localAttempted = true
+                )
+            }
+        }
         // 온라인도 실패 → 원문 유지(기존 동작과 동일)
         return HybridFirstStage(trimmed, false, localMs, onlineMs, onlineEngine, false, false, localAttempted)
     }

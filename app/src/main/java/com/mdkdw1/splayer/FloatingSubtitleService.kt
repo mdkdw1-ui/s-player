@@ -382,9 +382,26 @@ class FloatingSubtitleService : Service() {
         val colors = UiStyle.glassGradient(bgAlpha).toIntArray()
         return GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, colors).apply {
             shape = GradientDrawable.RECTANGLE
-            cornerRadius = dp(16).toFloat()
-            setStroke(dp(1), Color.argb(115, 165, 180, 252))
+            // v0.9.11: 모서리를 더 둥글게(18dp) + 유리 테두리를 조금 더 선명하게
+            cornerRadius = dp(18).toFloat()
+            setStroke(dp(1), Color.argb(140, 165, 180, 252))
         }
+    }
+
+    /** v0.9.11: 헤더과 자막 본문 사이 얇은 그라디언트 헤어라인. */
+    private fun hairlineView(): View {
+        val line = View(this)
+        val gd = GradientDrawable(
+            GradientDrawable.Orientation.LEFT_RIGHT,
+            intArrayOf(Color.argb(0, 165, 180, 252), Color.argb(110, 165, 180, 252), Color.argb(0, 255, 255, 255))
+        )
+        gd.cornerRadius = dp(1).toFloat()
+        line.background = gd
+        line.layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            dp(1)
+        )
+        return line
     }
 
     /** 반투명 캡슐 버튼 배경. */
@@ -692,6 +709,7 @@ class FloatingSubtitleService : Service() {
         }
 
         container.addView(header)
+        container.addView(hairlineView())
         container.addView(previousContextTextView)
         container.addView(originalTextView)
         container.addView(translatedTextView)
@@ -897,7 +915,8 @@ class FloatingSubtitleService : Service() {
             textSize = 11.5f
             setTypeface(Typeface.DEFAULT, Typeface.BOLD)
             gravity = Gravity.CENTER
-            setPadding(dp(9), dp(5), dp(9), dp(5))
+            // v0.9.11: 플로팅 자막 컨트롤 버튼 터치 영역 확대(높이 약 32dp)
+            setPadding(dp(10), dp(7), dp(10), dp(7))
             background = capsuleDrawable(Color.argb(56, 255, 255, 255), Color.argb(90, 165, 180, 252))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,

@@ -166,9 +166,11 @@ fun GradientPillButton(
 ) {
     val shape = RoundedCornerShape(50)
     val activeGradient = if (enabled) gradient else listOf(Color(0xFF2A3352), Color(0xFF232B45))
+    // v0.9.11: 버튼 터치 영역 최소 36dp 보장(시각 높이가 너무 작으면 올림).
+    val touchHeight = UiStyle.effectiveTouchDp(height.value, 36).dp
     Box(
         modifier = modifier
-            .height(height)
+            .height(touchHeight)
             .shadow(
                 elevation = if (enabled) 8.dp else 0.dp,
                 shape = shape,
@@ -205,9 +207,10 @@ fun GhostPillButton(
     height: Dp = 36.dp
 ) {
     val shape = RoundedCornerShape(50)
+    val touchHeight = UiStyle.effectiveTouchDp(height.value, 36).dp
     Box(
         modifier = modifier
-            .height(height)
+            .height(touchHeight)
             .clip(shape)
             .background(Color(0x26FFFFFF))
             .border(1.dp, Color(0x40A5B4FC), shape)
@@ -241,9 +244,10 @@ fun GlassSelectChip(
     } else {
         Brush.horizontalGradient(listOf(Color(0x2EFFFFFF), Color(0x14FFFFFF)))
     }
+    val touchHeight = UiStyle.effectiveTouchDp(height.value, UiStyle.COMPACT_TOUCH_DP).dp
     Box(
         modifier = modifier
-            .height(height)
+            .height(touchHeight)
             .shadow(
                 elevation = if (selected) 5.dp else 0.dp,
                 shape = shape,
