@@ -375,11 +375,9 @@ class ExoPcmSubtitleEngine(
             var usedLocalFallback = false
             var usedOffline = false
             var sttFailed = false
-            var engineLabel = "Groq"
 
             if (SttRoutingPolicy.shouldUseOfflineFirst(mode, offlineFn != null)) {
                 // ① 사용자가 SenseVoice 오프라인 모드를 직접 고른 경우 — Groq 를 호출하지 않는다.
-                engineLabel = "SenseVoice"
                 status(gen, "transcribing", "SenseVoice 오프라인 인식 중...")
                 val r = callOffline(offlineFn!!, item.samples, srcLang)
                 if (!isStillActive(gen)) return
@@ -392,7 +390,7 @@ class ExoPcmSubtitleEngine(
                         lastError = ""
                         LogBus.log(
                             TAG,
-                            "청크 ${item.durationMs}ms | $engineLabel ${sttElapsed}ms | pos=${item.capturePositionMs}ms (오프라인 모드)"
+                            "청크 ${item.durationMs}ms | SenseVoice ${sttElapsed}ms | pos=${item.capturePositionMs}ms (오프라인 모드)"
                         )
                     }
                     else -> {
@@ -428,7 +426,6 @@ class ExoPcmSubtitleEngine(
                         sttFailed = true
                         // ② Groq 한도 초과(429)·네트워크 오프라인 실패 등 → SenseVoice 모델이 있으면 자동 폴백
                         if (SttRoutingPolicy.shouldFallbackToOffline(mode, offlineFn != null, groq)) {
-                            engineLabel = "SenseVoice"
                             LogBus.log(
                                 TAG,
                                 "Groq ${SttRoutingPolicy.describeFailure(groq)} → SenseVoice 오프라인 자동 전환"
@@ -446,7 +443,7 @@ class ExoPcmSubtitleEngine(
                                     lastError = ""
                                     LogBus.log(
                                         TAG,
-                                        "청크 ${item.durationMs}ms | $engineLabel(자동 전환) ${sttElapsed}ms | pos=${item.capturePositionMs}ms"
+                                        "청크 ${item.durationMs}ms | SenseVoice(자동 전환) ${sttElapsed}ms | pos=${item.capturePositionMs}ms"
                                     )
                                 }
                                 else -> {
@@ -486,7 +483,6 @@ class ExoPcmSubtitleEngine(
                         original = local
                         detectedLang = null
                         usedLocalFallback = true
-                        engineLabel = "로컬 Whisper"
                     }
                 }
             }

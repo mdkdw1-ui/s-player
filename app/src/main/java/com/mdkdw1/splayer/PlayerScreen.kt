@@ -67,8 +67,6 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
     val videoFound by vm.videoFound.collectAsState()
     val modelStatus by vm.modelStatus.collectAsState()
     val captureOn by vm.captureOn.collectAsState()
-    val rawLevel by vm.rawLevel.collectAsState()
-    val outLevel by vm.outLevel.collectAsState()
     val logs by LogBus.lines.collectAsState()
     val whisperModel by vm.whisperModel.collectAsState()
     val senseVoice by vm.senseVoice.collectAsState()
@@ -147,9 +145,6 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
     // 원탭 외부 자막/오디오 캡처 시작 과정(오버레이 → RECORD_AUDIO → 알림 → MediaProjection)이 진행 중인지
     var pendingCaptureFlow by remember { mutableStateOf<CaptureFlow?>(null) }
     var notificationsAsked by remember { mutableStateOf(false) }
-
-    val lowVolume = captureOn && rawLevel in 0.0001f..0.005f
-    val silence = captureOn && rawLevel <= 0.0001f
 
     val showToast: (String) -> Unit = { msg ->
         android.widget.Toast.makeText(ctx, msg, android.widget.Toast.LENGTH_SHORT).show()

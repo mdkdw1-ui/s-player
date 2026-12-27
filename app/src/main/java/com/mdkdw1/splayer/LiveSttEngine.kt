@@ -218,9 +218,8 @@ class LiveSttEngine(
             val speechNow = rms >= LiveSttPolicy.SPEECH_RMS_THRESHOLD
 
             var chunks: List<PcmSubtitleChunker.Chunk> = emptyList()
-            var gen = 0
-            synchronized(bufferLock) {
-                gen = generation
+            val gen = synchronized(bufferLock) {
+                val g = generation
                 noSpeechMs = if (speechNow) 0L else noSpeechMs + durationMs
                 val res = ensureResampler(sampleRate)
                 val needed = res.estimateOutputSize(processed.size)
@@ -230,13 +229,13 @@ class LiveSttEngine(
                     // chunker 는 공급된 샘플을 내부 버퍼로 복사한다(호출 후 재사용 버퍼 변경 무해).
                     chunks = chunker.feed(pcm16Buf, outN)
                 }
+                g
             }
 
             updateIdleState(speechNow)
             if (chunks.isNotEmpty()) {
-                val g = gen
                 for (c in chunks) {
-                    enqueueUtterance(Utterance(c.samples, PcmSubtitlePolicy.SAMPLE_RATE, g))
+                    enqueueUtterance(Utterance(c.samples, PcmSubtitlePolicy.SAMPLE_RATE, gen))
                 }
             }
         } catch (e: Throwable) {
@@ -368,7 +367,7 @@ class LiveSttEngine(
             SttEngineMode.AUTO
         }
 
-        var result: PcmSttResult? = null
+        var result: PcmSttResult?
         var usedOffline = false
         val startedAt = System.currentTimeMillis()
 

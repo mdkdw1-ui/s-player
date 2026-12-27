@@ -34,8 +34,8 @@ class WavHeaderTest {
     }
 
     private fun parse(bytes: ByteArray): WavHeader.Info? =
-        WavHeader.parse(bytes.size.toLong()) { pos, buf, off, len ->
-            if (pos >= bytes.size) return@parse 0
+        WavHeader.parse(bytes.size.toLong()) cb@{ pos, buf, off, len ->
+            if (pos >= bytes.size) return@cb 0
             val n = minOf(len.toLong(), bytes.size - pos).toInt()
             System.arraycopy(bytes, pos.toInt(), buf, off, n)
             n

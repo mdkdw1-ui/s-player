@@ -15,6 +15,7 @@ import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.Icon
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -1260,7 +1261,7 @@ class FloatingSubtitleService : Service() {
         if (touchLocked) {
             builder.addAction(
                 Notification.Action.Builder(
-                    android.R.drawable.ic_lock_lock,
+                    Icon.createWithResource(this, android.R.drawable.ic_lock_lock),
                     "터치 잠금 해제",
                     servicePendingIntent(ACTION_UNLOCK, 2)
                 ).build()
@@ -1268,7 +1269,7 @@ class FloatingSubtitleService : Service() {
         }
         builder.addAction(
             Notification.Action.Builder(
-                android.R.drawable.ic_menu_close_clear_cancel,
+                Icon.createWithResource(this, android.R.drawable.ic_menu_close_clear_cancel),
                 "자막 끄기",
                 servicePendingIntent(ACTION_STOP, 1)
             ).build()

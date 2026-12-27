@@ -172,6 +172,7 @@ class SentenceContextTracker(
      * 다음 발화를 직전 문장에 이어 붙일 수 있는지 판단하고, 가능하면 합쳐진 문장을 돌려준다.
      * 상태는 바꾸지 않는다 — 번역이 끝난 뒤 [rememberCompleted] 로 갱신한다.
      */
+    @Suppress("UNUSED_PARAMETER")
     fun tryMerge(
         nextText: String,
         nextLanguage: String,

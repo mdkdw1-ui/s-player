@@ -12,6 +12,7 @@ import com.mdkdw1.splayer.audio.SpeechHint
  *
  * v0.9.5: SenseVoice 오프라인 엔진·Silero VAD 힌트·자막 대본(onSegment) 콜백을 전달한다.
  */
+@Suppress("UNUSED_PARAMETER")
 class TranslationPipeline(
     context: Context,
     private val language: SttLanguage,

@@ -40,6 +40,7 @@ object SenseVoiceRuntime {
      * [language] 는 "auto"/"ko"/"en"/"ja"/"zh" 이지만 SenseVoice 는 자동 감지("") 로 동작하고
      * 감지 언어를 결과의 [PcmSttResult.Success.language] 로 돌려준다.
      */
+    @Suppress("UNUSED_PARAMETER")
     fun transcribe(context: Context, samples16k: FloatArray, language: String = "auto"): PcmSttResult {
         if (samples16k.isEmpty()) return PcmSttResult.Success("", null)
         if (!SenseVoiceModelManager.state(context).modelReady) {

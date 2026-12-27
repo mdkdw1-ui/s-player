@@ -566,6 +566,7 @@ fun WebViewBox(
                         reportNav(view)
                     }
 
+                    @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
                     override fun onReceivedError(
                         view: WebView?, errorCode: Int, description: String?, failingUrl: String?
                     ) {

@@ -22,6 +22,7 @@ object StreamExtractor {
 
     private const val TAG = "StreamExtractor"
 
+    @Suppress("DEPRECATION")
     suspend fun extract(url: String): Result<StreamResult> = withContext(Dispatchers.IO) {
         try {
             LogBus.log(TAG, "extract: $url")
@@ -33,7 +34,7 @@ object StreamExtractor {
             val extractor = service.getStreamExtractor(url)
             extractor.fetchPage()
 
-            val title = extractor.name ?: "제목 없음"
+            val title = extractor.name.ifBlank { "제목 없음" }
             val durationSec = extractor.length
             // v0.26.5: thumbnails (복수형), 첫 번째 것 사용
             val thumbnail: String? = try {

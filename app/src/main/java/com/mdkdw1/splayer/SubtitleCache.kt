@@ -169,6 +169,7 @@ object SubtitleCache {
             ?.filter { it.isFile && it.name.endsWith(".srt") }
             ?.sortedByDescending { it.lastModified() } ?: emptyList()
 
+    @Suppress("UNUSED_PARAMETER")
     fun delete(context: Context, file: File): Boolean {
         // 대응하는 meta 파일도 함께 삭제
         val meta = File(file.parentFile, file.name.removeSuffix(".srt") + ".meta.json")

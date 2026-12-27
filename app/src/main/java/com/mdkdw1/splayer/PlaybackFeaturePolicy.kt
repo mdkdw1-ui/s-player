@@ -44,6 +44,7 @@ object PlaybackFeaturePolicy {
     fun webIgnoreAudioFocus(backgroundAudioEnabled: Boolean): Boolean = backgroundAudioEnabled
 
     /** 백그라운드 오디오 ON 이어도 무음 자막 모드(음소거)면 소리를 내지 않는다. */
+    @Suppress("UNUSED_PARAMETER")
     fun effectiveVolume(backgroundAudioEnabled: Boolean, muted: Boolean): Float =
         if (muted) 0f else 1f
 

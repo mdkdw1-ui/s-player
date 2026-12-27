@@ -111,11 +111,11 @@ object WhisperModelDownloader {
             if (!success) {
                 LogBus.log(TAG, "다운로드 실패: ${incompleteReason ?: "알 수 없음"}")
                 // 부분 파일이 남아 설치된 것처럼 보이는 문제를 막는다.
-                try { targetDoc?.delete() } catch (_: Exception) {}
+                try { targetDoc.delete() } catch (_: Exception) {}
                 return@withContext false
             }
 
-            LogBus.log(TAG, "다운로드 완료: ${targetDoc?.length() ?: 0} bytes")
+            LogBus.log(TAG, "다운로드 완료: ${targetDoc.length()} bytes")
 
             // 캐시에 복사 (JNI 용)
             WhisperModelStorage.copyToCache(context, model)
