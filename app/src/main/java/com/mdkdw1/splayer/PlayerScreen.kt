@@ -1046,6 +1046,7 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                 onCyclePosition = { vm.cycleSubtitlePosition() },
                 onCycleMaxLines = { vm.cycleSubtitleMaxLines() },
                 onCycleDisplayMode = { vm.cycleSubtitleDisplayMode() },
+                onApplyPreset = { vm.applySubtitlePreset(it) },
                 onToggleSentenceContext = { vm.toggleSentenceContext() },
                 onReset = { vm.resetSubtitleStyle() },
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)
@@ -2021,6 +2022,7 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                         onCyclePosition = { vm.cycleSubtitlePosition() },
                         onCycleMaxLines = { vm.cycleSubtitleMaxLines() },
                         onCycleDisplayMode = { vm.cycleSubtitleDisplayMode() },
+                        onApplyPreset = { vm.applySubtitlePreset(it) },
                         onToggleSentenceContext = { vm.toggleSentenceContext() },
                         onReset = { vm.resetSubtitleStyle() }
                     )
@@ -2293,10 +2295,29 @@ private fun SubtitleStyleControls(
     onCyclePosition: () -> Unit,
     onCycleMaxLines: () -> Unit,
     onCycleDisplayMode: () -> Unit,
+    onApplyPreset: (SubtitlePreset) -> Unit = {},
     onToggleSentenceContext: () -> Unit = {},
     onReset: () -> Unit
 ) {
     val st = style.normalized()
+    // v0.9.13: 자막 프리셋 한 방 적용 — 지금 설정과 같은 프리셋 칩은 선택 상태로 보인다.
+    val activePreset = st.activePreset()
+    Row(
+        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        SubtitlePreset.entries.forEach { preset ->
+            GlassSelectChip(
+                selected = activePreset == preset,
+                onClick = { onApplyPreset(preset) },
+                label = preset.label,
+                fontSize = 10,
+                height = 30.dp
+            )
+        }
+    }
+    Spacer(Modifier.height(6.dp))
     // 1줄: 표시 모드(원문+번역→번역만→원문만) · 문맥 이어 번역 · 위치 · 줄 수
     Row(
         modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
@@ -2400,6 +2421,7 @@ private fun SubtitleStyleCard(
     onCyclePosition: () -> Unit,
     onCycleMaxLines: () -> Unit,
     onCycleDisplayMode: () -> Unit,
+    onApplyPreset: (SubtitlePreset) -> Unit = {},
     onToggleSentenceContext: () -> Unit = {},
     onReset: () -> Unit,
     modifier: Modifier = Modifier
@@ -2435,6 +2457,7 @@ private fun SubtitleStyleCard(
             onCyclePosition = onCyclePosition,
             onCycleMaxLines = onCycleMaxLines,
             onCycleDisplayMode = onCycleDisplayMode,
+            onApplyPreset = onApplyPreset,
             onToggleSentenceContext = onToggleSentenceContext,
             onReset = onReset
         )

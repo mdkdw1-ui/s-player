@@ -1085,6 +1085,9 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
     fun resetSubtitleStyle() = updateSubtitleStyle { SubtitleStyleConfig.DEFAULT }
 
+    /** v0.9.13: 자막 프리셋(시네마·선명하게·작게·원문만·상단 선명) 적용. */
+    fun applySubtitlePreset(preset: SubtitlePreset) = updateSubtitleStyle { preset.config }
+
     fun togglePip() {
         val next = !_pipEnabled.value
         WebPrefs.setPipEnabled(getApplication(), next)

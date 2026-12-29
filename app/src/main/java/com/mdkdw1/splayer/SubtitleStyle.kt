@@ -129,6 +129,20 @@ data class SubtitleStyleConfig(
 
     fun displayModeLabel(): String = normalized().displayMode.label
 
+    /** v0.9.13: 현재 설정이 [preset] 과 같은 값인지(정규화 후 모든 필드 비교). */
+    fun matchesPreset(preset: SubtitlePreset): Boolean {
+        val a = normalized()
+        val b = preset.config.normalized()
+        return a.fontScale == b.fontScale &&
+            a.backgroundOpacity == b.backgroundOpacity &&
+            a.position == b.position &&
+            a.maxLines == b.maxLines &&
+            a.displayMode == b.displayMode
+    }
+
+    /** v0.9.13: 지금 설정과 일치하는 프리셋(없으면 null). */
+    fun activePreset(): SubtitlePreset? = SubtitlePreset.entries.firstOrNull { matchesPreset(it) }
+
     companion object {
         const val MIN_FONT_SCALE = 0.7f
         const val MAX_FONT_SCALE = 1.6f
@@ -171,6 +185,23 @@ data class SubtitleStyleConfig(
         fun nextMaxLines(current: Int): Int =
             (current.coerceIn(MIN_LINES, MAX_LINES) % MAX_LINES) + 1
     }
+}
+
+/**
+ * v0.9.13: 자막 스타일을 한 번에 바꾸는 프리셋 — 슬라이더를 하나씩 만지지 않아도
+ * 상황(영화·강의·작은 화면·원문만)에 맞는 크기·배경·줄 수·표시 모드를 적용한다.
+ */
+enum class SubtitlePreset(val label: String, val description: String, val config: SubtitleStyleConfig) {
+    CINEMA("🎬 시네마", "기본 자막 스타일",
+        SubtitleStyleConfig(fontScale = 1.0f, backgroundOpacity = 0.78f, position = SubtitlePosition.BOTTOM, maxLines = 2, displayMode = SubtitleDisplayMode.DUAL)),
+    CLEAR("✨ 선명하게", "큰 글자·진한 배경",
+        SubtitleStyleConfig(fontScale = 1.25f, backgroundOpacity = 0.95f, position = SubtitlePosition.BOTTOM, maxLines = 2, displayMode = SubtitleDisplayMode.DUAL)),
+    COMPACT("🔹 작게", "한 줄·옅은 배경",
+        SubtitleStyleConfig(fontScale = 0.8f, backgroundOpacity = 0.45f, position = SubtitlePosition.BOTTOM, maxLines = 1, displayMode = SubtitleDisplayMode.DUAL)),
+    ORIGINAL("📝 원문만", "번역 없이 원문만",
+        SubtitleStyleConfig(fontScale = 1.0f, backgroundOpacity = 0.78f, position = SubtitlePosition.BOTTOM, maxLines = 2, displayMode = SubtitleDisplayMode.ORIGINAL_ONLY)),
+    TOP_CLEAR("⬆ 상단 선명", "큰 글자·상단 고정",
+        SubtitleStyleConfig(fontScale = 1.25f, backgroundOpacity = 0.85f, position = SubtitlePosition.TOP, maxLines = 2, displayMode = SubtitleDisplayMode.DUAL))
 }
 
 /** Android SharedPreferences 저장/복원. 순수 정규화는 [SubtitleStyleConfig] 가 담당한다. */
