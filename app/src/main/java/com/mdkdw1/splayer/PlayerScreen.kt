@@ -41,12 +41,16 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -132,6 +136,8 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
     var styleDialogOpen by remember { mutableStateOf(false) }
     var recentDialogOpen by remember { mutableStateOf(false) }
     var transcriptDialogOpen by remember { mutableStateOf(false) }
+    // v0.9.14: 자막 대본 검색어
+    var transcriptQuery by remember { mutableStateOf("") }
     // v0.8.7~0.8.8: 웹·로컬 모두 히어로 카드·배속 슬라이더·옵션 칩/자막 패널은 기본 접힘 (상단 ⚙ / ⋮ 로만 펼침)
     var webToolsExpanded by remember { mutableStateOf(WebLayoutPolicy.WEB_TOOLS_DEFAULT_EXPANDED) }
 
@@ -2095,11 +2101,45 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                         CapsuleTextButton("📤 TXT 공유", onClick = exportTxtShare, tint = SPalette.Sky)
                     }
                     Spacer(Modifier.height(8.dp))
+                    // v0.9.14: 대본 검색 — 원문·번역에서 찾고 일치 부분을 노랗게 표시한다
+                    val tq = transcriptQuery.trim()
+                    val shownTranscript = TranscriptSearch.filter(transcriptEntries, tq)
+                    BasicTextField(
+                        value = transcriptQuery,
+                        onValueChange = { transcriptQuery = it },
+                        singleLine = true,
+                        textStyle = TextStyle(color = Color.White, fontSize = 12.sp),
+                        cursorBrush = SolidColor(SPalette.Mint),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(Color(0xFF1B2436), RoundedCornerShape(8.dp))
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        decorationBox = { inner ->
+                            Box {
+                                if (transcriptQuery.isEmpty()) {
+                                    Text("대본 검색 (원문·번역)", color = Color(0xFF7C8DA8), fontSize = 12.sp)
+                                }
+                                inner()
+                            }
+                        }
+                    )
+                    val transSummary = TranscriptSearch.summary(shownTranscript.size, transcriptEntries.size, tq)
+                    if (transSummary.isNotEmpty()) {
+                        Text(
+                            transSummary,
+                            color = Color(0xFF7C8DA8),
+                            fontSize = 10.sp,
+                            modifier = Modifier.padding(top = 4.dp)
+                        )
+                    }
+                    Spacer(Modifier.height(8.dp))
                     if (transcriptEntries.isEmpty()) {
                         Text("아직 기록된 자막이 없습니다\n재생 중 자막이 나오면 타임라인이 쌓입니다.")
+                    } else if (shownTranscript.isEmpty() && tq.isNotEmpty()) {
+                        Text("검색 결과가 없습니다 · 다른 검색어를 입력해 보세요", color = Color(0xFF9E9E9E), fontSize = 12.sp)
                     } else {
                         LazyColumn(modifier = Modifier.fillMaxWidth().heightIn(max = 300.dp)) {
-                            items(transcriptEntries) { e ->
+                            items(shownTranscript) { e ->
                                 Column(modifier = Modifier.padding(vertical = 4.dp)) {
                                     Text(
                                         "[${ResumePolicy.formatClock(e.startMs)} - ${ResumePolicy.formatClock(e.endMs)}]",
@@ -2107,10 +2147,10 @@ fun PlayerScreen(vm: PlayerViewModel = viewModel()) {
                                         fontSize = 9.sp
                                     )
                                     if (e.original.isNotBlank()) {
-                                        Text(e.original, color = Color(0xFFB0D0FF), fontSize = 11.sp)
+                                        Text(highlightTranscript(e.original, tq), color = Color(0xFFB0D0FF), fontSize = 11.sp)
                                     }
                                     if (e.translated.isNotBlank()) {
-                                        Text(e.translated, color = Color.White, fontSize = 13.sp)
+                                        Text(highlightTranscript(e.translated, tq), color = Color.White, fontSize = 13.sp)
                                     }
                                 }
                                 HorizontalDivider(color = Color(0xFF333333))
@@ -2902,5 +2942,30 @@ private fun CapsuleTextButton(
         contentAlignment = Alignment.Center
     ) {
         Text(text, color = tint, fontSize = 10.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+    }
+}
+
+/**
+ * v0.9.14: 대본 검색어와 일치하는 부분을 노랗게 표시한 AnnotatedString.
+ * 검색어가 없거나 일치하는 곳이 없으면 원문 그대로.
+ */
+private fun highlightTranscript(
+    text: String,
+    query: String,
+    markBackground: Color = Color(0xFFFDE047),
+    markText: Color = Color(0xFF0F172A)
+): AnnotatedString {
+    val ranges = TranscriptSearch.highlightRanges(text, query)
+    if (ranges.isEmpty()) return AnnotatedString(text)
+    return buildAnnotatedString {
+        var pos = 0
+        for (r in ranges) {
+            if (r.first > pos) append(text.substring(pos, r.first))
+            withStyle(SpanStyle(background = markBackground, color = markText, fontWeight = FontWeight.SemiBold)) {
+                append(text.substring(r.first, r.last + 1))
+            }
+            pos = r.last + 1
+        }
+        if (pos < text.length) append(text.substring(pos))
     }
 }
